@@ -1,0 +1,248 @@
+namespace blood_minimax_harness
+
+priv struct LineReader {
+    buf: std.bytes.Bytes,
+    pos: u64 = 0,
+    eof: bool = false,
+}
+
+priv fn new_line_reader() -> LineReader {
+    LineReader {
+        buf: std.bytes.Bytes.new(),
+        pos: 0,
+        eof: false,
+    }
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+priv fn read_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let len = r.buf.len()
+        let view_bytes = r.buf.view_of()
+        let nl_at: Option<u64> = loop (i: u64 = r.pos) {
+            if i >= len {
+                break .None
+            }
+            if view_bytes[i] == '\n' {
+                break .Some(i)
+            }
+            continue(i + 1)
+        }
+        if nl_at is .Some(idx) {
+            let line_end = if idx > r.pos && view_bytes[idx - 1] == '\r' { idx - 1 } else { idx }
+            let slice = view_bytes[r.pos..line_end]
+            let line = std.text.from_utf8_slice(slice) ?? ""
+            r.pos = idx + 1
+            if r.pos >= len {
+                r.buf.clear()
+                r.pos = 0
+            }
+            return .Some(line)
+        }
+        if r.eof {
+            if r.pos < len {
+                let slice = view_bytes[r.pos..len]
+                let line = std.text.from_utf8_slice(slice) ?? ""
+                r.buf.clear()
+                r.pos = 0
+                return .Some(line)
+            }
+            return .None
+        }
+        let n = std.sys.Stdio.read_in(mut r.buf)?
+        if n == 0 {
+            r.eof = true
+        }
+    }
+}
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_stdout(
+        "Commands:\n"
+    )?
+    write_stdout("  /models            Fetch and list available models from GET /v1/models\n")?
+    write_stdout("  /use <id|index>    Select active model by ID or list number\n")?
+    write_stdout("  /key <api_key>     Set MINIMAX_API_KEY and immediately discover models\n")?
+    write_stdout("  /base <url>        Set MINIMAX_BASE_URL endpoint\n")?
+    write_stdout("  /reset             Clear conversation history\n")?
+    write_stdout("  /help              Show this help message\n")?
+    write_stdout("  /exit              Exit Blood.ide\n")?
+}
+
+priv fn print_models(models: Vec<ModelInfo>, active_model: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if models.is_empty() {
+        write_stdout("No models returned by endpoint.\n")?
+        return
+    }
+    write_stdout("Available models (${models.len()}):\n")?
+    for i in 0u64..models.len() {
+        let m = models[i]
+        let marker = if m.id == active_model { "*" } else { " " }
+        let idx = i + 1
+        if m.owned_by.is_empty() {
+            write_stdout("  ${marker} ${idx}. ${m.id}\n")?
+        } else {
+            write_stdout("  ${marker} ${idx}. ${m.id} (${m.owned_by})\n")?
+        }
+    }
+}
+
+priv fn run_model_discovery(mut agent: AgentState) needs { HttpClient, std.sys.Stdio } fails { std.sys.IoError } {
+    write_stdout("Discovering models from ${agent.config.base_url}/models ...\n")?
+    let res = try discover_models(mut agent)
+    match res {
+        .Ok(models) => {
+            print_models(models, agent.config.model)?
+            if !agent.config.model.is_empty() {
+                write_stdout("Active model: ${agent.config.model}\n")?
+            }
+        }
+        .Err(err) => {
+            write_stdout("Model discovery failed: ${format_minimax_error(err)}\n")?
+        }
+    }
+}
+
+priv fn after_prefix(line: str, prefix: str) -> str {
+    let rest: view str = line[prefix.len()..line.len()]
+    rest.trim()
+}
+
+pub fn run_cli() -> u8 needs { HttpClient, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cfg = load_config()
+    let agent = new_agent(move cfg)
+    let reader = new_line_reader()
+
+    write_stdout("Blood.ide — MiniMax Coding Harness\n")?
+    write_stdout("Endpoint: ${agent.config.base_url}\n")?
+    write_stdout("API Key:  ${mask_api_key(agent.config.api_key)}\n")?
+
+    if has_api_key(agent.config) {
+        run_model_discovery(mut agent)?
+    } else {
+        write_stdout("MINIMAX_API_KEY is not set.\n")?
+        write_stdout("Enter MINIMAX_API_KEY (or press Enter to configure later via /key): ")?
+        let first = read_line(mut reader)?
+        if first is .Some(key_line) {
+            let trimmed_key = key_line.trim()
+            if !trimmed_key.is_empty() {
+                agent.config.api_key = trimmed_key
+                write_stdout("API key set (${mask_api_key(agent.config.api_key)}).\n")?
+                run_model_discovery(mut agent)?
+            }
+        } else {
+            return 0
+        }
+    }
+
+    write_stdout("Type a prompt or /help for commands.\n")?
+
+    loop {
+        let model_label = if agent.config.model.is_empty() { "no-model" } else { agent.config.model }
+        write_stdout("\n[${model_label}]> ")?
+        let maybe_line = read_line(mut reader)?
+        let .Some(raw_line) = maybe_line else {
+            write_stdout("\n")?
+            break 0
+        }
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line == "/exit" || line == "/quit" {
+            write_stdout("Goodbye.\n")?
+            break 0
+        }
+        if line == "/help" {
+            print_help()?
+            continue
+        }
+        if line == "/reset" {
+            reset_conversation(mut agent)
+            write_stdout("Conversation reset.\n")?
+            continue
+        }
+        if line == "/models" {
+            run_model_discovery(mut agent)?
+            continue
+        }
+        if line.starts_with("/key") {
+            let key_arg = after_prefix(line, "/key")
+            if key_arg.is_empty() {
+                write_stdout("Usage: /key <your-minimax-api-key>\n")?
+            } else {
+                agent.config.api_key = key_arg
+                write_stdout("API key updated (${mask_api_key(agent.config.api_key)}).\n")?
+                run_model_discovery(mut agent)?
+            }
+            continue
+        }
+        if line.starts_with("/base") {
+            let base_arg = after_prefix(line, "/base")
+            if base_arg.is_empty() {
+                write_stdout("Current endpoint: ${agent.config.base_url}\n")?
+            } else {
+                agent.config.base_url = normalize_base_url(base_arg)
+                write_stdout("Endpoint updated: ${agent.config.base_url}\n")?
+            }
+            continue
+        }
+        if line.starts_with("/use") {
+            let selector = after_prefix(line, "/use")
+            if selector.is_empty() {
+                write_stdout("Usage: /use <model-id|index>\n")?
+            } else {
+                let res = try select_model(mut agent, selector)
+                match res {
+                    .Ok(chosen) => write_stdout("Active model set to: $chosen\n")?
+                    .Err(err) => write_stdout("${format_minimax_error(err)}\n")?
+                }
+            }
+            continue
+        }
+
+        let res = try run_turn(mut agent, line)
+        match res {
+            .Ok(answer) => {
+                write_stdout("\n${answer}\n")?
+            }
+            .Err(err) => {
+                write_stdout("Error: ${format_minimax_error(err)}\n")?
+            }
+        }
+    }
+}
+
+priv layer MockCliHttp: HttpClient {
+    fn send(req: HttpRequest) -> HttpResponse fails { MinimaxError } {
+        if req.method == "GET" && req.url.ends_with("/models") {
+            return HttpResponse {
+                status: 200,
+                body: "{\"data\":[{\"id\":\"MiniMax-M2\",\"owned_by\":\"minimax\"},{\"id\":\"MiniMax-M2-Highspeed\",\"owned_by\":\"minimax\"}]}",
+            }
+        }
+        HttpResponse {
+            status: 200,
+            body: "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Ready to code in Blood!\"}}]}",
+        }
+    }
+}
+
+test "cli key-first discovery, /use, chat turn, and /exit" {
+    provide { MockCliHttp, std.sys.Env.Empty, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("sk-live-demo-1234\n/use 2\nhello\n/exit\n")
+        let code = run_cli()?
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Blood.ide")
+        assert out.contains("Available models (2):")
+        assert out.contains("MiniMax-M2-Highspeed")
+        assert out.contains("Active model set to: MiniMax-M2-Highspeed")
+        assert out.contains("Ready to code in Blood!")
+        assert out.contains("Goodbye.")
+    }
+}

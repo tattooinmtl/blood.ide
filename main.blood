@@ -1,0 +1,14 @@
+namespace blood_minimax_harness
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { HttpClient.Curl } {
+        try {
+            run_cli()?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-minimax-harness: $e")
+                1
+            }
+        }
+    }
+}

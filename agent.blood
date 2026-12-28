@@ -1,0 +1,144 @@
+namespace blood_minimax_harness
+
+pub const SYSTEM_PROMPT: str = "You are Blood.ide, a concise and reliable AI coding assistant running in a Blood harness connected to MiniMax. Use read_file, write_file, list_dir, and run_cmd when you need to inspect files, edit code, or run tests. Explain changes clearly and verify your work."
+
+pub struct AgentState {
+    config: Config,
+    models: Vec<ModelInfo>,
+    messages: Vec<Message>,
+    policy: ToolPolicy,
+    max_tool_rounds: u64 = 12,
+}
+
+pub fn new_agent(move config: Config) -> AgentState {
+    let messages: Vec<Message> = [Message {
+        role: "system",
+        content: SYSTEM_PROMPT,
+    }]
+    AgentState {
+        config,
+        models: [],
+        messages,
+        policy: ToolPolicy {},
+    }
+}
+
+pub fn reset_conversation(mut state: AgentState) {
+    state.messages.clear()
+    state.messages.push(Message {
+        role: "system",
+        content: SYSTEM_PROMPT,
+    })
+}
+
+pub fn discover_models(mut state: AgentState) -> Vec<ModelInfo> needs { HttpClient } fails { MinimaxError } {
+    let models = fetch_models(state.config)?
+    state.models = models.clone()
+    if state.config.model.trim().is_empty() && !state.models.is_empty() {
+        state.config.model = state.models[0].id.clone()
+    }
+    models
+}
+
+pub fn select_model(mut state: AgentState, selector: str) -> str fails { MinimaxError } {
+    let trimmed = selector.trim()
+    if trimmed.is_empty() {
+        fail .MissingModel
+    }
+    let parsed_idx = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    if parsed_idx >= 1 && parsed_idx <= state.models.len() {
+        let chosen = state.models[parsed_idx - 1].id.clone()
+        state.config.model = chosen.clone()
+        return chosen
+    }
+    state.config.model = trimmed.clone()
+    trimmed
+}
+
+pub fn run_turn(
+    mut state: AgentState,
+    user_input: str,
+) -> str needs { HttpClient, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MinimaxError } {
+    state.messages.push(Message {
+        role: "user",
+        content: user_input.clone(),
+    })
+    let tools_schema = tool_definitions_json()
+    loop (round: u64 = 0) {
+        if round >= state.max_tool_rounds {
+            return "[stopped after reaching max tool rounds (${state.max_tool_rounds})]"
+        }
+        let reply = chat_completion(state.config, state.messages, tools_schema)?
+        let tool_calls = reply.tool_calls
+        let content = reply.content
+        state.messages.push(Message {
+            role: "assistant",
+            content: content.clone(),
+            tool_calls: tool_calls.clone(),
+        })
+        if tool_calls.is_empty() {
+            return content
+        }
+        for tc in tool_calls {
+            std.sys.Stdio.eprintln("[tool] ${tc.name}(${tc.arguments})")
+            let tool_out = try {
+                execute_tool(tc.name, tc.arguments, state.policy)?
+            } catch {
+                e => "ERROR: ${format_tool_error(e)}"
+            }
+            state.messages.push(Message {
+                role: "tool",
+                content: tool_out,
+                tool_call_id: tc.id.clone(),
+            })
+        }
+        continue(round + 1)
+    }
+}
+
+priv layer MockAgentLoopHttp: HttpClient {
+    fn send(req: HttpRequest) -> HttpResponse fails { MinimaxError } {
+        if req.method == "GET" && req.url.ends_with("/models") {
+            return HttpResponse {
+                status: 200,
+                body: "{\"data\":[{\"id\":\"MiniMax-M2\",\"owned_by\":\"minimax\"}]}",
+            }
+        }
+        if req.body is .Some(body) {
+            if body.contains("\"role\":\"tool\"") {
+                return HttpResponse {
+                    status: 200,
+                    body: "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"File says: blood rocks!\"}}]}",
+                }
+            }
+        }
+        HttpResponse {
+            status: 200,
+            body: "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_read\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/note.txt\\\"}\"}}]}}]}",
+        }
+    }
+}
+
+test "agent discovers models and executes a tool-call loop" {
+    provide { MockAgentLoopHttp, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        std.sys.write_text("/note.txt", "blood rocks!")?
+        let cfg = Config {
+            api_key: "sk-test-agent",
+            base_url: DEFAULT_BASE_URL,
+            model: "",
+        }
+        let agent = new_agent(move cfg)
+        let models = discover_models(mut agent)?
+        assert models.len() == 1
+        assert agent.config.model == "MiniMax-M2"
+        let answer = run_turn(mut agent, "What is in /note.txt?")?
+        assert answer == "File says: blood rocks!"
+        assert agent.messages.len() == 5
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("[tool] read_file")
+    }
+}

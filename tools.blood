@@ -1,0 +1,214 @@
+namespace blood_minimax_harness
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ToolPolicy {
+    allow_write: bool = true,
+    allow_shell: bool = true,
+    max_read_bytes: u64 = 131072,
+    cmd_timeout_ns: u64 = 30000000000,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ToolError {
+    UnknownTool { name: str },
+    PermissionDenied { tool: str, reason: str },
+    BadArgs { detail: str },
+    Io { detail: str },
+}
+
+pub fn format_tool_error(err: ToolError) -> str {
+    match err {
+        .UnknownTool { name } => "unknown tool: $name"
+        .PermissionDenied { tool, reason } => "tool '$tool' denied: $reason"
+        .BadArgs { detail } => "invalid tool arguments: $detail"
+        .Io { detail } => "tool I/O error: $detail"
+    }
+}
+
+pub fn read_file(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { ToolError } {
+    if path.trim().is_empty() {
+        fail .BadArgs { detail: "read_file requires a non-empty 'path'" }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "failed to read '$path'" }
+        std.Malformed { .. } => fail .Io { detail: "file '$path' is not valid UTF-8" }
+    }
+    if max_bytes > 0 && text.len() > max_bytes {
+        let cut = text.floor_char_boundary(max_bytes)
+        let prefix: view str = text[0..cut]
+        return "${prefix}\n... [truncated at ${cut} bytes of ${text.len()} total]"
+    }
+    text
+}
+
+pub fn write_file(path: str, content: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    if path.trim().is_empty() {
+        fail .BadArgs { detail: "write_file requires a non-empty 'path'" }
+    }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        let _ = try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail .Io { detail: "failed to create parent directory '$parent'" }
+        }
+    }
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "failed to write '$path'" }
+    }
+    "wrote ${content.len()} bytes to $path"
+}
+
+pub fn list_dir(path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let target = if path.trim().is_empty() { "." } else { path.trim() }
+    let entries = try {
+        std.sys.Fs.list(target)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "failed to list directory '$target'" }
+    }
+    let lines: Vec<str> = []
+    for entry in entries {
+        let tag = match entry.kind {
+            .Dir => "dir "
+            .File => "file"
+            .Symlink => "link"
+            .Other => "oth "
+        }
+        lines.push("${tag}  ${entry.name}")
+    }
+    lines.sort()
+    if lines.is_empty() {
+        return "(empty directory)"
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn format_process_output(out: std.sys.Output) -> str {
+    let code_text = match out.status {
+        .Code { code } => "exit_code: $code"
+        .Signal { number } => "killed_by_signal: $number"
+        .Unknown => "exit_status: unknown"
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(code_text)
+    if out.timed_out {
+        buf.push_str(" (timed out)")
+    }
+    if !out.stdout.is_empty() {
+        buf.push_str("\n--- stdout ---\n")
+        buf.push_str(out.stdout)
+    }
+    if !out.stderr.is_empty() {
+        buf.push_str("\n--- stderr ---\n")
+        buf.push_str(out.stderr)
+    }
+    buf.to_str() ?? code_text
+}
+
+pub fn run_cmd(command: str, cwd: str, timeout_ns: u64) -> str needs { std.sys.Process } fails { ToolError } {
+    if command.trim().is_empty() {
+        fail .BadArgs { detail: "run_cmd requires a non-empty 'command'" }
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.clone()]
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout_ns
+    let output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => output
+        std.sys.IoError { .. } => fail .Io { detail: "failed to run shell command" }
+    }
+    format_process_output(output)
+}
+
+pub fn tool_definitions_json() -> str {
+    "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 text file from disk.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read.\"}},\"required\":[\"path\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write UTF-8 text content to a file, creating parent directories if needed.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Destination file path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content to write.\"}},\"required\":[\"path\",\"content\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"description\":\"List files and subdirectories in a directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (defaults to current directory).\"}},\"required\":[]}}},{\"type\":\"function\",\"function\":{\"name\":\"run_cmd\",\"description\":\"Execute a shell command via /bin/sh -c and return exit code, stdout, and stderr.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional working directory.\"}},\"required\":[\"command\"]}}}]"
+}
+
+pub fn execute_tool(
+    name: str,
+    args_json: str,
+    policy: ToolPolicy,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let raw = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    if name == "read_file" {
+        let path = try {
+            cur.field("path")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "read_file missing string 'path': $e" }
+        }
+        return read_file(path, policy.max_read_bytes)?
+    }
+    if name == "write_file" {
+        if !policy.allow_write {
+            fail .PermissionDenied { tool: "write_file", reason: "filesystem writes are disabled by policy" }
+        }
+        let path = try {
+            cur.field("path")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "write_file missing string 'path': $e" }
+        }
+        let content = try {
+            cur.field("content")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "write_file missing string 'content': $e" }
+        }
+        return write_file(path, content)?
+    }
+    if name == "list_dir" {
+        let path = try {
+            cur.str_or("path", ".")?
+        } catch {
+            e => fail .BadArgs { detail: "list_dir invalid 'path': $e" }
+        }
+        return list_dir(path)?
+    }
+    if name == "run_cmd" {
+        if !policy.allow_shell {
+            fail .PermissionDenied { tool: "run_cmd", reason: "shell execution is disabled by policy" }
+        }
+        let command = try {
+            cur.field("command")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "run_cmd missing string 'command': $e" }
+        }
+        let cwd = try {
+            cur.str_or("cwd", "")?
+        } catch {
+            e => fail .BadArgs { detail: "run_cmd invalid 'cwd': $e" }
+        }
+        return run_cmd(command, cwd, policy.cmd_timeout_ns)?
+    }
+    fail .UnknownTool { name: name.clone() }
+}
+
+test "read_file, write_file, and list_dir work under MemFs" {
+    provide { std.sys.MemFs } {
+        let msg = write_file("/workspace/hello.txt", "hello blood")?
+        assert msg.contains("hello.txt")
+        let content = read_file("/workspace/hello.txt", 1024)?
+        assert content == "hello blood"
+        let listing = list_dir("/workspace")?
+        assert listing.contains("file  hello.txt")
+    }
+}
+
+test "execute_tool enforces write policy" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let ro = ToolPolicy { allow_write: false, allow_shell: false }
+        let res = try execute_tool("write_file", "{\"path\":\"/a.txt\",\"content\":\"hi\"}", ro)
+        assert res is .Err(.PermissionDenied { .. })
+    }
+}
+
+test "tool_definitions_json is valid JSON array" {
+    let raw = std.bytes.of_str(tool_definitions_json())
+    let cur = std.json.Cursor.new(raw.view_of())
+    assert cur.kind()? == .Array
+}

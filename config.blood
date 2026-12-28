@@ -1,0 +1,89 @@
+namespace blood_minimax_harness
+
+pub const DEFAULT_BASE_URL: str = "https://api.minimax.io/v1"
+
+@derive(std.Eq, std.Show)
+pub struct Config {
+    api_key: str,
+    base_url: str,
+    model: str,
+}
+
+pub fn normalize_base_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return DEFAULT_BASE_URL.clone()
+    }
+    let end = trimmed.len()
+    loop (n: u64 = end) {
+        if n > 0 && trimmed.byte(n - 1) == '/' {
+            continue(n - 1)
+        }
+        if n == 0 {
+            return DEFAULT_BASE_URL.clone()
+        }
+        let view_slice: view str = trimmed[0..n]
+        break view_slice.to_owned()
+    }
+}
+
+pub fn load_config() -> Config needs { std.sys.Env } {
+    let api_key = (std.sys.Env.var("MINIMAX_API_KEY") ?? "").trim()
+    let base_raw = std.sys.Env.var("MINIMAX_BASE_URL") ?? ""
+    let model = (std.sys.Env.var("MINIMAX_MODEL") ?? "").trim()
+    Config {
+        api_key,
+        base_url: normalize_base_url(base_raw),
+        model,
+    }
+}
+
+pub fn has_api_key(cfg: Config) -> bool {
+    !cfg.api_key.trim().is_empty()
+}
+
+pub fn mask_api_key(key: str) -> str {
+    let trimmed = key.trim()
+    if trimmed.is_empty() {
+        return "(unset)"
+    }
+    let n = trimmed.len()
+    if n <= 8 {
+        return "****"
+    }
+    let head: view str = trimmed[0..4]
+    let tail_start = n - 4
+    let tail: view str = trimmed[tail_start..n]
+    "${head}...${tail}"
+}
+
+test "normalize_base_url strips trailing slashes and defaults" {
+    assert normalize_base_url("") == DEFAULT_BASE_URL
+    assert normalize_base_url("   ") == DEFAULT_BASE_URL
+    assert normalize_base_url("https://api.minimax.io/v1/") == "https://api.minimax.io/v1"
+    assert normalize_base_url("https://api-us.minimax.io/v1///") == "https://api-us.minimax.io/v1"
+}
+
+test "load_config reads environment variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("MINIMAX_API_KEY", "sk-test-12345678")
+        std.sys.Env.Test.set("MINIMAX_BASE_URL", "https://api-us.minimax.io/v1/")
+        std.sys.Env.Test.set("MINIMAX_MODEL", "MiniMax-M2")
+        let cfg = load_config()
+        assert has_api_key(cfg)
+        assert cfg.api_key == "sk-test-12345678"
+        assert cfg.base_url == "https://api-us.minimax.io/v1"
+        assert cfg.model == "MiniMax-M2"
+        assert mask_api_key(cfg.api_key) == "sk-t...5678"
+    }
+}
+
+test "load_config defaults when unset" {
+    provide { std.sys.Env.Empty } {
+        let cfg = load_config()
+        assert !has_api_key(cfg)
+        assert cfg.base_url == DEFAULT_BASE_URL
+        assert cfg.model == ""
+        assert mask_api_key(cfg.api_key) == "(unset)"
+    }
+}

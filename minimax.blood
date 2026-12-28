@@ -1,0 +1,467 @@
+namespace blood_minimax_harness
+
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    method: str,
+    url: str,
+    api_key: str,
+    body: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HttpResponse {
+    status: u64,
+    body: str,
+}
+
+@derive(std.Eq, std.Show)
+pub enum MinimaxError {
+    MissingApiKey,
+    MissingModel,
+    Transport { detail: str },
+    HttpStatus { status: u64, body: str },
+    Parse { detail: str },
+}
+
+pub fn format_minimax_error(err: MinimaxError) -> str {
+    match err {
+        .MissingApiKey => "MINIMAX_API_KEY is not set. Run /key <your-api-key> to configure it."
+        .MissingModel => "No model selected. Run /models to discover models and /use <model> to select one."
+        .Transport { detail } => "HTTP transport error: $detail"
+        .HttpStatus { status, body } => "MiniMax API error (HTTP $status): $body"
+        .Parse { detail } => "Failed to parse MiniMax response: $detail"
+    }
+}
+
+pub service HttpClient default HttpClient.Curl {
+    fn send(req: HttpRequest) -> HttpResponse fails { MinimaxError };
+}
+
+priv fn curl_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let raw = std.bytes.of_str(s)
+    for b in raw {
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn build_curl_config(req: HttpRequest) -> str {
+    let cfg = std.bytes.Bytes.new()
+    cfg.push_str("url = \"")
+    cfg.push_str(curl_escape(req.url))
+    cfg.push_str("\"\n")
+    cfg.push_str("request = \"")
+    cfg.push_str(curl_escape(req.method))
+    cfg.push_str("\"\n")
+    cfg.push_str("header = \"Authorization: Bearer ")
+    cfg.push_str(curl_escape(req.api_key))
+    cfg.push_str("\"\n")
+    cfg.push_str("header = \"Accept: application/json\"\n")
+    if req.body is .Some(body) {
+        cfg.push_str("header = \"Content-Type: application/json\"\n")
+        cfg.push_str("data-raw = \"")
+        cfg.push_str(curl_escape(body))
+        cfg.push_str("\"\n")
+    }
+    cfg.to_str() ?? ""
+}
+
+priv fn parse_curl_output(raw: str) -> HttpResponse fails { MinimaxError } {
+    let n = raw.len()
+    let split_at: Option<u64> = loop (i: u64 = n) {
+        if i == 0 {
+            break .None
+        }
+        if raw.byte(i - 1) == '\n' {
+            break .Some(i - 1)
+        }
+        continue(i - 1)
+    }
+    let .Some(idx) = split_at else {
+        fail .Transport { detail: "unexpected curl output without HTTP status trailer" }
+    }
+    let body_view: view str = raw[0..idx]
+    let status_start = idx + 1
+    let status_view: view str = raw[status_start..n]
+    let status_text = status_view.trim()
+    let status = try {
+        std.num.parse_u64(status_text)?
+    } catch {
+        std.Malformed { .. } => fail .Transport { detail: "invalid HTTP status code: $status_text" }
+        std.Overflow { .. } => fail .Transport { detail: "invalid HTTP status code: $status_text" }
+    }
+    HttpResponse { status, body: body_view.to_owned() }
+}
+
+pub layer HttpClient.Curl: HttpClient needs { std.sys.Process } {
+    fn send(req: HttpRequest) -> HttpResponse fails { MinimaxError } {
+        let cmd = std.sys.command("curl")
+        cmd.args = [
+            "-sS",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "120",
+            "-w",
+            "\n%{http_code}",
+            "-K",
+            "-",
+        ]
+        let config_text = build_curl_config(req)
+        let config_bytes = std.bytes.of_str(config_text)
+        let child = try {
+            std.sys.spawn_stdin(cmd)?
+        } catch {
+            e => fail .Transport { detail: "failed to spawn curl: $e" }
+        }
+        let wrote = try {
+            child.write_all(config_bytes.view_of())?
+        } catch {
+            e => {
+                child.abort()
+                fail .Transport { detail: "failed writing request to curl stdin: $e" }
+            }
+        }
+        let _ = wrote
+        let output = try {
+            child.close()?
+        } catch {
+            e => fail .Transport { detail: "curl execution failed: $e" }
+        }
+        match output.status {
+            .Code { code } => {
+                if code != 0 {
+                    let msg = output.stderr.trim()
+                    let detail = if msg.is_empty() { "curl exited with status $code" } else { msg }
+                    fail .Transport { detail }
+                }
+            }
+            .Signal { number } => fail .Transport { detail: "curl terminated by signal $number" }
+            .Unknown => fail .Transport { detail: "curl exited with unknown status" }
+        }
+        parse_curl_output(output.stdout)?
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ModelInfo {
+    id: str,
+    owned_by: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolCall {
+    id: str,
+    name: str,
+    arguments: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Message {
+    role: str,
+    content: str = "",
+    tool_call_id: str = "",
+    tool_calls: Vec<ToolCall> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChatResult {
+    content: str,
+    tool_calls: Vec<ToolCall>,
+    finish_reason: str = "",
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+pub fn parse_models_response(body: str) -> Vec<ModelInfo> fails { MinimaxError } {
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw.view_of())
+    let data = try {
+        root.field("data")?
+    } catch {
+        e => fail .Parse { detail: "missing or invalid 'data' array in /models response: $e" }
+    }
+    let models: Vec<ModelInfo> = []
+    loop {
+        let next = try {
+            data.next_elem()?
+        } catch {
+            e => fail .Parse { detail: "invalid element in /models 'data' array: $e" }
+        }
+        let .Some(item) = next else { break }
+        let id = try {
+            item.field("id")?.as_str()?
+        } catch {
+            e => fail .Parse { detail: "model entry missing string 'id': $e" }
+        }
+        let owned_by = item.str_or("owned_by", "") ?? ""
+        models.push(ModelInfo { id, owned_by })
+    }
+    models
+}
+
+pub fn fetch_models(cfg: Config) -> Vec<ModelInfo> needs { HttpClient } fails { MinimaxError } {
+    if !has_api_key(cfg) {
+        fail .MissingApiKey
+    }
+    let url = "${cfg.base_url}/models"
+    let resp = HttpClient.send(HttpRequest {
+        method: "GET",
+        url,
+        api_key: cfg.api_key.clone(),
+        body: .None,
+    })?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus { status: resp.status, body: resp.body }
+    }
+    parse_models_response(resp.body)?
+}
+
+pub fn build_chat_request_json(model: str, messages: Vec<Message>, tools_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"model\":")
+    push_json_str(mut out, model)
+    out.push_str(",\"messages\":[")
+    for i in 0u64..messages.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let msg = messages[i]
+        out.push_str("{\"role\":")
+        push_json_str(mut out, msg.role)
+        if !msg.tool_call_id.is_empty() {
+            out.push_str(",\"tool_call_id\":")
+            push_json_str(mut out, msg.tool_call_id)
+        }
+        if !msg.tool_calls.is_empty() {
+            if !msg.content.is_empty() {
+                out.push_str(",\"content\":")
+                push_json_str(mut out, msg.content)
+            } else {
+                out.push_str(",\"content\":null")
+            }
+            out.push_str(",\"tool_calls\":[")
+            for j in 0u64..msg.tool_calls.len() {
+                if j > 0 {
+                    out.push_byte(',')
+                }
+                let tc = msg.tool_calls[j]
+                out.push_str("{\"id\":")
+                push_json_str(mut out, tc.id)
+                out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                push_json_str(mut out, tc.name)
+                out.push_str(",\"arguments\":")
+                push_json_str(mut out, tc.arguments)
+                out.push_str("}}")
+            }
+            out.push_byte(']')
+        } else {
+            out.push_str(",\"content\":")
+            push_json_str(mut out, msg.content)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if !tools_json.trim().is_empty() {
+        out.push_str(",\"tools\":")
+        out.push_str(tools_json)
+        out.push_str(",\"tool_choice\":\"auto\"")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn parse_chat_response(body: str) -> ChatResult fails { MinimaxError } {
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw.view_of())
+    let choices = try {
+        root.field("choices")?
+    } catch {
+        e => fail .Parse { detail: "missing 'choices' in chat completion response: $e" }
+    }
+    let first_choice = try {
+        choices.index(0)?
+    } catch {
+        e => fail .Parse { detail: "empty 'choices' array in chat completion response: $e" }
+    }
+    let finish_reason = first_choice.str_or("finish_reason", "") ?? ""
+    let message = try {
+        first_choice.field("message")?
+    } catch {
+        e => fail .Parse { detail: "missing 'message' in choice[0]: $e" }
+    }
+    let content = try {
+        let opt_c = message.opt_field("content")?
+        if opt_c is .Some(c) {
+            match c.kind()? {
+                .Str => c.as_str()?
+                .Null => ""
+                _ => ""
+            }
+        } else {
+            ""
+        }
+    } catch {
+        e => fail .Parse { detail: "invalid 'content' field in assistant message: $e" }
+    }
+
+    let tool_calls: Vec<ToolCall> = []
+    let opt_tcs = try {
+        message.opt_field("tool_calls")?
+    } catch {
+        e => fail .Parse { detail: "invalid 'tool_calls' field: $e" }
+    }
+    if opt_tcs is .Some(tcs_cursor) {
+        let is_array = try {
+            tcs_cursor.kind()? == .Array
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if is_array {
+            let cur = tcs_cursor
+            loop {
+                let next = try {
+                    cur.next_elem()?
+                } catch {
+                    e => fail .Parse { detail: "invalid tool_call entry: $e" }
+                }
+                let .Some(tc) = next else { break }
+                let id = tc.str_or("id", "") ?? ""
+                let func = try {
+                    tc.field("function")?
+                } catch {
+                    e => fail .Parse { detail: "tool_call missing 'function' object: $e" }
+                }
+                let name = try {
+                    func.field("name")?.as_str()?
+                } catch {
+                    e => fail .Parse { detail: "tool_call.function missing 'name': $e" }
+                }
+                let arguments = try {
+                    func.str_or("arguments", "{}")?
+                } catch {
+                    std.json.Bad { .. } => "{}"
+                }
+                tool_calls.push(ToolCall { id, name, arguments })
+            }
+        }
+    }
+
+    ChatResult { content, tool_calls, finish_reason }
+}
+
+pub fn chat_completion(
+    cfg: Config,
+    messages: Vec<Message>,
+    tools_json: str,
+) -> ChatResult needs { HttpClient } fails { MinimaxError } {
+    if !has_api_key(cfg) {
+        fail .MissingApiKey
+    }
+    if cfg.model.trim().is_empty() {
+        fail .MissingModel
+    }
+    let url = "${cfg.base_url}/chat/completions"
+    let payload = build_chat_request_json(cfg.model, messages, tools_json)
+    let resp = HttpClient.send(HttpRequest {
+        method: "POST",
+        url,
+        api_key: cfg.api_key.clone(),
+        body: .Some(payload),
+    })?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .HttpStatus { status: resp.status, body: resp.body }
+    }
+    parse_chat_response(resp.body)?
+}
+
+priv layer MockModelsHttp: HttpClient {
+    fn send(req: HttpRequest) -> HttpResponse fails { MinimaxError } {
+        if req.method == "GET" && req.url.ends_with("/models") {
+            HttpResponse {
+                status: 200,
+                body: "{\"object\":\"list\",\"data\":[{\"id\":\"MiniMax-M2\",\"owned_by\":\"minimax\"},{\"id\":\"MiniMax-M2-Highspeed\",\"owned_by\":\"minimax\"}]}",
+            }
+        } else {
+            HttpResponse {
+                status: 404,
+                body: "{\"error\":\"not found\"}",
+            }
+        }
+    }
+}
+
+priv layer MockChatToolCallHttp: HttpClient {
+    fn send(_req: HttpRequest) -> HttpResponse fails { MinimaxError } {
+        HttpResponse {
+            status: 200,
+            body: "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]}}]}",
+        }
+    }
+}
+
+test "fetch_models discovers models from /v1/models" {
+    provide { MockModelsHttp } {
+        let cfg = Config {
+            api_key: "sk-test-key",
+            base_url: DEFAULT_BASE_URL,
+            model: "",
+        }
+        let models = fetch_models(cfg)?
+        assert models.len() == 2
+        assert models[0].id == "MiniMax-M2"
+        assert models[0].owned_by == "minimax"
+        assert models[1].id == "MiniMax-M2-Highspeed"
+    }
+}
+
+test "fetch_models rejects missing api key" {
+    provide { MockModelsHttp } {
+        let cfg = Config {
+            api_key: "",
+            base_url: DEFAULT_BASE_URL,
+            model: "",
+        }
+        let res = try fetch_models(cfg)
+        assert res == .Err(.MissingApiKey)
+    }
+}
+
+test "chat_completion parses tool calls" {
+    provide { MockChatToolCallHttp } {
+        let cfg = Config {
+            api_key: "sk-test-key",
+            base_url: DEFAULT_BASE_URL,
+            model: "MiniMax-M2",
+        }
+        let msgs: Vec<Message> = [Message { role: "user", content: "read README.md" }]
+        let reply = chat_completion(cfg, msgs, "[]")?
+        assert reply.finish_reason == "tool_calls"
+        assert reply.content == ""
+        assert reply.tool_calls.len() == 1
+        assert reply.tool_calls[0].id == "call_1"
+        assert reply.tool_calls[0].name == "read_file"
+        assert reply.tool_calls[0].arguments == "{\"path\":\"README.md\"}"
+    }
+}
+
+test "parse_curl_output extracts body and status" {
+    let parsed = parse_curl_output("{\"ok\":true}\n200")?
+    assert parsed.status == 200
+    assert parsed.body == "{\"ok\":true}"
+}
