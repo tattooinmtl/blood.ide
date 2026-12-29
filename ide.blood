@@ -1,0 +1,809 @@
+namespace blood_minimax_harness
+
+@derive(std.Eq, std.Show, Copy)
+pub enum IdePane {
+    Files,
+    Code,
+    Chat,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FileEntry {
+    name: str,
+    is_dir: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChatEntry {
+    role: str,
+    text: str,
+}
+
+@derive(std.Eq, std.Show)
+pub enum IdeMsg {
+    SelectFile { idx: u64 },
+    FocusPane { pane: IdePane },
+    ToggleModelPicker,
+    PickModel { idx: u64 },
+    RefreshModels,
+    RefreshFiles,
+    FilesLoaded { entries: Vec<FileEntry> },
+    FileOpened { path: str, lines: Vec<str>, err: str },
+    ModelsDiscovered { models: Vec<ModelInfo>, active_model: str, err: str },
+    AgentReply { text: str, err: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum WorkerJob {
+    ListFiles { dir: str },
+    OpenFile { path: str },
+    DiscoverModels,
+    SetKey { api_key: str },
+    SetBase { base_url: str },
+    SetModel { selector: str },
+    ResetChat,
+    SendPrompt { prompt: str },
+}
+
+pub struct IdeState {
+    config: Config,
+    models: Vec<ModelInfo>,
+    files: Vec<FileEntry>,
+    selected_file_idx: u64 = 0,
+    open_file_path: str = "",
+    open_file_lines: Vec<str> = [],
+    code_scroll: u32 = 0,
+    chat_log: Vec<ChatEntry> = [],
+    chat_scroll: u32 = 0,
+    input: tui.TextInputState,
+    focus_pane: IdePane = .Chat,
+    busy: bool = false,
+    status_text: str = "Ready",
+    show_model_picker: bool = false,
+    pending_jobs: Vec<WorkerJob> = [],
+}
+
+pub fn new_ide_state(move config: Config) -> IdeState {
+    let initial_status = if has_api_key(config) {
+        "Discovering MiniMax models..."
+    } else {
+        "Set API key with /key <api-key>"
+    }
+    let welcome: Vec<ChatEntry> = [
+        ChatEntry {
+            role: "system",
+            text: "Welcome to Blood.ide! Type a coding prompt below, or use /key, /models, /use, /base, /reset.",
+        },
+    ]
+    IdeState {
+        config,
+        models: [],
+        files: [],
+        open_file_lines: [
+            "// Select a file from the left pane to view it here.",
+            "// Press Tab to switch panes, Ctrl+M for the model picker.",
+        ],
+        chat_log: welcome,
+        input: tui.TextInputState.single_line(),
+        busy: false,
+        status_text: initial_status,
+    }
+}
+
+priv fn push_chat(mut s: IdeState, role: str, text: str) {
+    s.chat_log.push(ChatEntry { role: role.clone(), text: text.clone() })
+}
+
+priv fn queue_job(mut s: IdeState, move job: WorkerJob) {
+    s.pending_jobs.push(move job)
+}
+
+priv fn pane_title(label: str, active: bool) -> str {
+    if active {
+        "* ${label}"
+    } else {
+        label.clone()
+    }
+}
+
+priv fn role_prefix(role: str) -> str {
+    if role == "user" {
+        "You"
+    } else if role == "assistant" {
+        "MiniMax"
+    } else if role == "tool" {
+        "Tool"
+    } else if role == "error" {
+        "Error"
+    } else {
+        "System"
+    }
+}
+
+priv fn role_color(role: str) -> tui.Color {
+    if role == "user" {
+        tui.Color.hex(0x7dcfff)
+    } else if role == "assistant" {
+        tui.Color.hex(0x9ece6a)
+    } else if role == "tool" {
+        tui.Color.hex(0xe0af68)
+    } else if role == "error" {
+        tui.Color.hex(0xf7768e)
+    } else {
+        tui.Color.hex(0x8a93b2)
+    }
+}
+
+pub fn draw_ide(mut s: IdeState, mut v: tui.View<IdeMsg>) {
+    let model_label = if s.config.model.is_empty() {
+        "(no model)"
+    } else {
+        s.config.model
+    }
+    let left_status = "Blood.ide  |  Model: ${model_label}  |  Key: ${mask_api_key(s.config.api_key)}"
+    let right_status = if s.busy {
+        "[BUSY] ${s.status_text}"
+    } else {
+        s.status_text
+    }
+
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        tui.kit.status_bar(mut v, "top_bar", left_status, right_status)
+
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 1, padding: .xy(1, 0) }) { mut v =>
+            // Left pane: workspace file tree
+            let files_title = pane_title("Files (${s.files.len()})", s.focus_pane == .Files)
+            tui.kit.panel(
+                mut v,
+                "files_pane",
+                files_title,
+                tui.Box {
+                    width: .Fixed { cells: 26 },
+                    height: .Fill,
+                    border: .Rounded,
+                    selected: s.focus_pane == .Files,
+                },
+            ) { mut v =>
+                if s.files.is_empty() {
+                    v.text("(no files loaded)", .{ dim: true })
+                } else {
+                    v.scroll("files_scroll", tui.Scroll { width: .Fill, height: .Fill }) { mut v =>
+                        for i in 0u64..s.files.len() {
+                            let entry = s.files[i]
+                            let icon = if entry.is_dir { "[D] " } else { "    " }
+                            let marker = if i == s.selected_file_idx { "> " } else { "  " }
+                            let label = "${marker}${icon}${entry.name}"
+                            v.button("file_${i}", label, .SelectFile { idx: i })
+                        }
+                    }
+                }
+            }
+
+            // Center pane: code viewer
+            let editor_name = if s.open_file_path.is_empty() {
+                "Editor"
+            } else {
+                "Editor — ${s.open_file_path}"
+            }
+            let code_title = pane_title(editor_name, s.focus_pane == .Code)
+            tui.kit.panel(
+                mut v,
+                "code_pane",
+                code_title,
+                tui.Box {
+                    width: .FillWeight { weight: 3 },
+                    height: .Fill,
+                    border: .Rounded,
+                    selected: s.focus_pane == .Code,
+                },
+            ) { mut v =>
+                v.scroll(
+                    "code_scroll",
+                    tui.Scroll {
+                        width: .Fill,
+                        height: .Fill,
+                        offset_y: s.code_scroll,
+                    },
+                ) { mut v =>
+                    for i in 0u64..s.open_file_lines.len() {
+                        let line_no = i + 1
+                        let line_text = s.open_file_lines[i]
+                        v.rich { mut v =>
+                            v.span("${line_no} | ", .{ foreground: tui.Color.hex(0x636da6), dim: true })
+                            v.span(line_text, .{})
+                        }
+                    }
+                }
+            }
+
+            // Right pane: MiniMax chat + prompt input
+            let chat_title = pane_title("MiniMax Agent", s.focus_pane == .Chat)
+            tui.kit.panel(
+                mut v,
+                "chat_pane",
+                chat_title,
+                tui.Box {
+                    width: .FillWeight { weight: 3 },
+                    height: .Fill,
+                    border: .Rounded,
+                    selected: s.focus_pane == .Chat,
+                },
+            ) { mut v =>
+                v.scroll(
+                    "chat_scroll",
+                    tui.Scroll {
+                        width: .Fill,
+                        height: .Fill,
+                        offset_y: s.chat_scroll,
+                        gap: 1,
+                    },
+                ) { mut v =>
+                    for i in 0u64..s.chat_log.len() {
+                        let item = s.chat_log[i]
+                        let prefix = role_prefix(item.role)
+                        let color = role_color(item.role)
+                        v.col(tui.Box { width: .Fill }) { mut v =>
+                            v.text("${prefix}:", .{ foreground: color, bold: true })
+                            v.text(item.text, .{ wrap: true })
+                        }
+                    }
+                }
+
+                v.box(tui.Box {
+                    width: .Fill,
+                    height: .Fixed { cells: 3 },
+                    border: .TopThin,
+                    padding: .xy(1, 0),
+                }) { mut v =>
+                    let placeholder = if has_api_key(s.config) {
+                        "Ask MiniMax or type /models, /use, /key, /reset..."
+                    } else {
+                        "Type /key <MINIMAX_API_KEY> to connect..."
+                    }
+                    tui.text_input(mut v, "prompt_input", mut s.input, placeholder)
+                }
+            }
+        }
+
+        tui.kit.key_hints(mut v, "hints_bar", [
+            tui.kit.KeyHint { key: "Enter", label: "Send" },
+            tui.kit.KeyHint { key: "Tab", label: "Pane" },
+            tui.kit.KeyHint { key: "Ctrl+M", label: "Models" },
+            tui.kit.KeyHint { key: "Ctrl+R", label: "Refresh" },
+            tui.kit.KeyHint { key: "Ctrl+C", label: "Quit" },
+        ])
+
+        if s.show_model_picker {
+            tui.kit.modal(mut v, "model_modal", "MiniMax Models (Esc to close)") { mut v =>
+                if s.models.is_empty() {
+                    v.text("No models discovered yet. Set /key or click Refresh.", .{ dim: true })
+                } else {
+                    for i in 0u64..s.models.len() {
+                        let m = s.models[i]
+                        let mark = if m.id == s.config.model { "* " } else { "  " }
+                        let label = "${mark}${m.id}"
+                        v.button("pick_model_${i}", label, .PickModel { idx: i })
+                    }
+                }
+                v.row(tui.Box { gap: 2, padding: .xy(0, 1) }) { mut v =>
+                    v.button("refresh_models_btn", "Refresh /v1/models", .RefreshModels)
+                    v.button("close_models_btn", "Close", .ToggleModelPicker)
+                }
+            }
+        }
+    }
+}
+
+priv fn submit_input(mut s: IdeState) -> tui.Action {
+    let raw = s.input.text()
+    let line = raw.trim()
+    s.input.clear()
+    if line.is_empty() {
+        return .Redraw
+    }
+    if line == "/exit" || line == "/quit" {
+        return .Quit
+    }
+    if line == "/reset" {
+        s.chat_log.clear()
+        push_chat(mut s, "system", "Conversation cleared.")
+        s.status_text = "Conversation reset"
+        queue_job(mut s, .ResetChat)
+        return .Redraw
+    }
+    if line == "/models" {
+        s.show_model_picker = true
+        s.busy = true
+        s.status_text = "Discovering models..."
+        queue_job(mut s, .DiscoverModels)
+        return .Redraw
+    }
+    if line.starts_with("/key") {
+        let rest: view str = line[4..line.len()]
+        let key_arg = rest.trim()
+        if key_arg.is_empty() {
+            push_chat(mut s, "error", "Usage: /key <MINIMAX_API_KEY>")
+        } else {
+            s.config.api_key = key_arg.clone()
+            s.busy = true
+            s.status_text = "Key set; discovering models..."
+            push_chat(mut s, "system", "API key set (${mask_api_key(key_arg)}). Fetching /v1/models...")
+            queue_job(mut s, .SetKey { api_key: key_arg })
+        }
+        return .Redraw
+    }
+    if line.starts_with("/base") {
+        let rest: view str = line[5..line.len()]
+        let base_arg = rest.trim()
+        if base_arg.is_empty() {
+            push_chat(mut s, "system", "Endpoint: ${s.config.base_url}")
+        } else {
+            let norm = normalize_base_url(base_arg)
+            s.config.base_url = norm.clone()
+            s.status_text = "Endpoint updated"
+            push_chat(mut s, "system", "Endpoint set to ${norm}")
+            queue_job(mut s, .SetBase { base_url: norm })
+        }
+        return .Redraw
+    }
+    if line.starts_with("/use") {
+        let rest: view str = line[4..line.len()]
+        let sel = rest.trim()
+        if sel.is_empty() {
+            push_chat(mut s, "error", "Usage: /use <model-id|index>")
+        } else {
+            s.config.model = sel.clone()
+            s.status_text = "Model: ${sel}"
+            push_chat(mut s, "system", "Selected model: ${sel}")
+            queue_job(mut s, .SetModel { selector: sel })
+        }
+        return .Redraw
+    }
+    if line == "/files" {
+        s.status_text = "Refreshing files..."
+        queue_job(mut s, .ListFiles { dir: "." })
+        return .Redraw
+    }
+
+    push_chat(mut s, "user", line)
+    s.busy = true
+    s.status_text = "Thinking..."
+    queue_job(mut s, .SendPrompt { prompt: line })
+    .Redraw
+}
+
+pub fn update_ide(mut s: IdeState, move msg: IdeMsg) -> tui.Action {
+    match msg {
+        .SelectFile { idx } => {
+            if idx < s.files.len() {
+                s.selected_file_idx = idx
+                let entry = s.files[idx]
+                if !entry.is_dir {
+                    s.status_text = "Opening ${entry.name}..."
+                    queue_job(mut s, .OpenFile { path: entry.name.clone() })
+                }
+            }
+            .Redraw
+        }
+        .FocusPane { pane } => {
+            s.focus_pane = pane
+            .Redraw
+        }
+        .ToggleModelPicker => {
+            s.show_model_picker = !s.show_model_picker
+            .Redraw
+        }
+        .PickModel { idx } => {
+            if idx < s.models.len() {
+                let chosen = s.models[idx].id.clone()
+                s.config.model = chosen.clone()
+                s.show_model_picker = false
+                s.status_text = "Model: ${chosen}"
+                push_chat(mut s, "system", "Switched model to ${chosen}")
+                queue_job(mut s, .SetModel { selector: chosen })
+            }
+            .Redraw
+        }
+        .RefreshModels => {
+            s.busy = true
+            s.status_text = "Discovering models..."
+            queue_job(mut s, .DiscoverModels)
+            .Redraw
+        }
+        .RefreshFiles => {
+            s.status_text = "Refreshing files..."
+            queue_job(mut s, .ListFiles { dir: "." })
+            .Redraw
+        }
+        .FilesLoaded { entries } => {
+            s.files = entries
+            if s.selected_file_idx >= s.files.len() && !s.files.is_empty() {
+                s.selected_file_idx = 0
+            }
+            if !s.busy {
+                s.status_text = "Loaded ${s.files.len()} items"
+            }
+            .Redraw
+        }
+        .FileOpened { path, lines, err } => {
+            if !err.is_empty() {
+                push_chat(mut s, "error", err)
+                s.status_text = "Failed to open file"
+            } else {
+                s.open_file_path = path.clone()
+                s.open_file_lines = lines
+                s.code_scroll = 0
+                s.status_text = "Viewing ${path}"
+            }
+            .Redraw
+        }
+        .ModelsDiscovered { models, active_model, err } => {
+            s.busy = false
+            if !err.is_empty() {
+                s.status_text = "Discovery failed"
+                push_chat(mut s, "error", "Model discovery failed: ${err}")
+            } else {
+                s.models = models
+                if !active_model.is_empty() {
+                    s.config.model = active_model.clone()
+                }
+                s.status_text = "Found ${s.models.len()} models"
+                let names: Vec<str> = []
+                for m in s.models {
+                    names.push(m.id.clone())
+                }
+                let joined = std.text.join(names, ", ")
+                push_chat(mut s, "system", "Discovered ${s.models.len()} model(s): ${joined}. Active: ${s.config.model}")
+            }
+            .Redraw
+        }
+        .AgentReply { text, err } => {
+            s.busy = false
+            if !err.is_empty() {
+                s.status_text = "Error"
+                push_chat(mut s, "error", err)
+            } else {
+                s.status_text = "Ready"
+                push_chat(mut s, "assistant", text)
+                queue_job(mut s, .ListFiles { dir: "." })
+            }
+            .Redraw
+        }
+    }
+}
+
+pub fn handle_ide_event(mut s: IdeState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('m', terminal.MOD_CTRL), ev) {
+        s.show_model_picker = !s.show_model_picker
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
+        s.status_text = "Refreshing files..."
+        queue_job(mut s, .ListFiles { dir: "." })
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        if s.show_model_picker {
+            s.show_model_picker = false
+            return .Redraw
+        }
+        return .None
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.focus_pane = match s.focus_pane {
+            .Files => .Code
+            .Code => .Chat
+            .Chat => .Files
+        }
+        return .Redraw
+    }
+
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            if s.focus_pane == .Chat && !s.show_model_picker {
+                let res = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+                return match res {
+                    .Submit => submit_input(mut s)
+                    .Changed => .Redraw
+                    .Cancel => {
+                        s.input.clear()
+                        .Redraw
+                    }
+                    .None => .None
+                }
+            }
+            if s.focus_pane == .Code {
+                if code == terminal.KEY_DOWN || code == 'j' {
+                    s.code_scroll += 1
+                    return .Redraw
+                }
+                if code == terminal.KEY_UP || code == 'k' {
+                    if s.code_scroll > 0 {
+                        s.code_scroll -= 1
+                    }
+                    return .Redraw
+                }
+                if code == terminal.KEY_PAGE_DOWN {
+                    s.code_scroll += 15
+                    return .Redraw
+                }
+                if code == terminal.KEY_PAGE_UP {
+                    if s.code_scroll > 15 {
+                        s.code_scroll -= 15
+                    } else {
+                        s.code_scroll = 0
+                    }
+                    return .Redraw
+                }
+            }
+            if s.focus_pane == .Files {
+                if (code == terminal.KEY_DOWN || code == 'j') && !s.files.is_empty() {
+                    if s.selected_file_idx + 1 < s.files.len() {
+                        s.selected_file_idx += 1
+                    }
+                    return .Redraw
+                }
+                if (code == terminal.KEY_UP || code == 'k') && s.selected_file_idx > 0 {
+                    s.selected_file_idx -= 1
+                    return .Redraw
+                }
+                if code == terminal.KEY_ENTER && s.selected_file_idx < s.files.len() {
+                    let entry = s.files[s.selected_file_idx]
+                    if !entry.is_dir {
+                        s.status_text = "Opening ${entry.name}..."
+                        queue_job(mut s, .OpenFile { path: entry.name.clone() })
+                        return .Redraw
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn drain_pending_jobs(mut s: IdeState, jobs: std.sync.Channel<WorkerJob>) {
+    if s.pending_jobs.is_empty() {
+        return
+    }
+    let batch = std.mem.take(mut s.pending_jobs)
+    batch.reverse()
+    while (try batch.pop()).ok() is .Some(job) {
+        let _ = jobs.try_send(move job)
+    }
+}
+
+priv fn load_file_entries(dir: str) -> Vec<FileEntry> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for e in raw {
+        if e.name.starts_with(".") {
+            continue
+        }
+        if e.kind == .Dir {
+            dirs.push(e.name.clone())
+        } else {
+            files.push(e.name.clone())
+        }
+    }
+    dirs.sort()
+    files.sort()
+    let out: Vec<FileEntry> = []
+    for d in dirs {
+        out.push(FileEntry { name: d.clone(), is_dir: true })
+    }
+    for f in files {
+        out.push(FileEntry { name: f.clone(), is_dir: false })
+    }
+    out
+}
+
+priv fn run_worker(
+    jobs: std.sync.Channel<WorkerJob>,
+    inbox: std.sync.Channel<IdeMsg>,
+    waker: terminal.Waker,
+    initial_config: Config,
+) needs { HttpClient, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys } {
+    let agent = new_agent(initial_config.clone())
+    loop {
+        let res = try jobs.recv()
+        let .Ok(job) = res else { break }
+        match job {
+            .ListFiles { dir } => {
+                let entries = load_file_entries(dir)
+                let _ = inbox.send(.FilesLoaded { entries })
+                let _ = waker.wake()
+            }
+            .OpenFile { path } => {
+                let read_res = try read_file(path, 131072)
+                match read_res {
+                    .Ok(text) => {
+                        let _ = inbox.send(.FileOpened { path, lines: text.lines(), err: "" })
+                    }
+                    .Err(e) => {
+                        let _ = inbox.send(.FileOpened { path, lines: [], err: format_tool_error(e) })
+                    }
+                }
+                let _ = waker.wake()
+            }
+            .DiscoverModels => {
+                let disc = try discover_models(mut agent)
+                match disc {
+                    .Ok(models) => {
+                        let _ = inbox.send(.ModelsDiscovered {
+                            models,
+                            active_model: agent.config.model.clone(),
+                            err: "",
+                        })
+                    }
+                    .Err(e) => {
+                        let _ = inbox.send(.ModelsDiscovered {
+                            models: [],
+                            active_model: agent.config.model.clone(),
+                            err: format_minimax_error(e),
+                        })
+                    }
+                }
+                let _ = waker.wake()
+            }
+            .SetKey { api_key } => {
+                agent.config.api_key = api_key
+                let disc = try discover_models(mut agent)
+                match disc {
+                    .Ok(models) => {
+                        let _ = inbox.send(.ModelsDiscovered {
+                            models,
+                            active_model: agent.config.model.clone(),
+                            err: "",
+                        })
+                    }
+                    .Err(e) => {
+                        let _ = inbox.send(.ModelsDiscovered {
+                            models: [],
+                            active_model: agent.config.model.clone(),
+                            err: format_minimax_error(e),
+                        })
+                    }
+                }
+                let _ = waker.wake()
+            }
+            .SetBase { base_url } => {
+                agent.config.base_url = base_url
+            }
+            .SetModel { selector } => {
+                let sel = try select_model(mut agent, selector)
+                if sel is .Err(e) {
+                    let _ = inbox.send(.AgentReply { text: "", err: format_minimax_error(e) })
+                    let _ = waker.wake()
+                }
+            }
+            .ResetChat => {
+                reset_conversation(mut agent)
+            }
+            .SendPrompt { prompt } => {
+                let turn = try run_turn(mut agent, prompt)
+                match turn {
+                    .Ok(answer) => {
+                        let _ = inbox.send(.AgentReply { text: answer, err: "" })
+                    }
+                    .Err(e) => {
+                        let _ = inbox.send(.AgentReply { text: "", err: format_minimax_error(e) })
+                    }
+                }
+                let _ = waker.wake()
+            }
+        }
+    }
+}
+
+pub fn run_ide_tui() -> u8 needs {
+    HttpClient,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.tasks.Tasks,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let cfg = load_config()
+    let worker_cfg = cfg.clone()
+    let state = new_ide_state(move cfg)
+    let config = tui.RunConfig { title: "Blood.ide" }
+    let rt = tui.Runtime.new<IdeMsg>(120, 32, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<IdeMsg>(64)
+    defer std.sync.Channel.release(inbox)
+    let jobs = std.sync.Channel.new<WorkerJob>(64)
+    defer std.sync.Channel.release(jobs)
+
+    let _ = jobs.try_send(.ListFiles { dir: "." })
+    if has_api_key(state.config) {
+        state.busy = true
+        let _ = jobs.try_send(.DiscoverModels)
+    }
+
+    let status: i32 = 0
+    scope {
+        let worker_task = fork {
+            run_worker(jobs, inbox, waker, worker_cfg)
+        }
+        status = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wake,
+            inbox,
+            { mut s, mut v => draw_ide(mut s, mut v) },
+            { mut s, move msg =>
+                let act = update_ide(mut s, move msg)
+                drain_pending_jobs(mut s, jobs)
+                act
+            },
+            { mut s, ev, _ =>
+                let act = handle_ide_event(mut s, ev)
+                drain_pending_jobs(mut s, jobs)
+                act
+            },
+        )
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(inbox)
+        worker_task.join()
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "ide renders 3-pane layout with files, code, and chat" {
+    let cfg = Config {
+        api_key: "sk-demo-12345678",
+        base_url: DEFAULT_BASE_URL,
+        model: "MiniMax-M2",
+    }
+    let state = new_ide_state(move cfg)
+    state.files = [
+        FileEntry { name: "main.blood", is_dir: false },
+        FileEntry { name: "config.blood", is_dir: false },
+    ]
+    state.open_file_path = "main.blood"
+    state.open_file_lines = ["namespace blood_minimax_harness", "pub fn main() -> u8 { 0 }"]
+
+    let app = tui.TestApp.new<IdeMsg>(120, 30)
+    app.draw { mut v => draw_ide(mut state, mut v) }
+    assert app.contains("Blood.ide")
+    assert app.contains("MiniMax-M2")
+    assert app.contains("main.blood")
+    assert app.contains("pub fn main()")
+    assert app.contains("MiniMax Agent")
+}
+
+test "ide slash /key queues SetKey and model picker toggles" {
+    let cfg = Config {
+        api_key: "",
+        base_url: DEFAULT_BASE_URL,
+        model: "",
+    }
+    let state = new_ide_state(move cfg)
+    state.input.set_text("/key sk-fresh-9999")
+    let act = handle_ide_event(mut state, .Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS })
+    assert act == .Redraw
+    assert state.config.api_key == "sk-fresh-9999"
+    assert state.pending_jobs.len() == 1
+    assert state.pending_jobs[0] == .SetKey { api_key: "sk-fresh-9999" }
+
+    let toggle = handle_ide_event(mut state, .Key { code: 'm', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert toggle == .Redraw
+    assert state.show_model_picker
+}

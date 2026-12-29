@@ -1,14 +1,38 @@
 namespace blood_minimax_harness
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    provide { HttpClient.Curl } {
-        try {
-            run_cli()?
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln("blood-minimax-harness: $e")
-                1
+priv fn wants_cli_mode(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--cli" || arg == "-c" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.tasks.PoolTasks,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        HttpClient.Curl,
+    } {
+        let args = std.os.args()
+        let use_cli = wants_cli_mode(args) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(0)
+        if use_cli {
+            try {
+                run_cli()?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("blood-ide: $e")
+                    1
+                }
             }
+        } else {
+            run_ide_tui()
         }
     }
 }
