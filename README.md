@@ -19,6 +19,25 @@ A full-screen Terminal IDE & capability-isolated AI coding harness written in **
 - `Ctrl+R` — Refresh current directory
 - `Ctrl+C` — Quit
 
+## Install the `blood` Command
+
+Run the installer to launch **Blood.ide** from any terminal just by typing `blood` (while `blood build`, `blood test`, `blood check`, etc. still forward seamlessly to the Blood compiler):
+
+**Windows (PowerShell):**
+```powershell
+git -C C:\Users\ThePa\blood.ide pull
+powershell -ExecutionPolicy Bypass -File C:\Users\ThePa\blood.ide\install\install.ps1
+. $PROFILE
+blood
+```
+
+**Linux / macOS:**
+```bash
+./install/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+blood
+```
+
 ## Quick Start
 
 ```bash
@@ -27,9 +46,9 @@ export MINIMAX_API_KEY="your-key-here"
 # export MINIMAX_BASE_URL="https://api.minimax.io/v1"
 # export MINIMAX_MODEL="MiniMax-M2"
 
-blood test
-blood run            # Full-screen Terminal IDE (default in TTY)
-blood run -- --cli   # Line-based interactive CLI
+blood                # Full-screen Terminal IDE (default in TTY)
+blood --cli          # Line-based interactive CLI
+blood test           # Forwards to the Blood compiler
 ```
 
 See [plan.md](plan.md) for the full architecture.
