@@ -1,0 +1,234 @@
+namespace blood_minimax_harness
+
+pub const PERMISSIONS_PATH: str = ".blood-ide/permissions.json"
+
+@derive(std.Eq, std.Show)
+pub enum ApprovalChoice {
+    AllowAlwaysProject,
+    AllowOnce,
+    Reject,
+    Other { response: str },
+}
+
+@derive(std.Eq, std.Show)
+pub struct ApprovalRequest {
+    tool_name: str,
+    pipeline_kind: str,
+    explanation: str,
+    details: str,
+}
+
+pub fn requires_approval(tool_name: str) -> bool {
+    if tool_name == "write_file" {
+        return true
+    }
+    if tool_name == "edit_file" {
+        return true
+    }
+    if tool_name == "run_cmd" {
+        return true
+    }
+    if tool_name == "create_tool" {
+        return true
+    }
+    if tool_name == "create_skill" {
+        return true
+    }
+    if tool_name == "register_mcp" {
+        return true
+    }
+    if tool_name == "invoke_custom_tool" {
+        return true
+    }
+    false
+}
+
+pub fn pipeline_kind_for(tool_name: str) -> str {
+    if tool_name == "create_tool" {
+        return "Creation Pipeline — New Custom Tool"
+    }
+    if tool_name == "create_skill" {
+        return "Creation Pipeline — New Skill"
+    }
+    if tool_name == "register_mcp" {
+        return "Creation Pipeline — Register MCP Server"
+    }
+    if tool_name == "invoke_custom_tool" {
+        return "Execution Pipeline — Custom Tool"
+    }
+    if tool_name == "run_cmd" {
+        return "Execution Pipeline — Shell / Toolchain Command"
+    }
+    if tool_name == "write_file" {
+        return "Creation Pipeline — Write File"
+    }
+    if tool_name == "edit_file" {
+        return "Modification Pipeline — Edit File"
+    }
+    "Agent Pipeline"
+}
+
+pub fn load_project_allows() -> Vec<str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(PERMISSIONS_PATH)?
+    } catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    let raw = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let arr = try {
+        root.field("allow_project")?
+    } catch {
+        std.json.Bad { .. } => return []
+    }
+    let out: Vec<str> = []
+    loop {
+        let next = try {
+            arr.next_elem()?
+        } catch {
+            std.json.Bad { .. } => break
+        }
+        let .Some(el) = next else { break }
+        let name = try {
+            el.as_str()?
+        } catch {
+            std.json.Bad { .. } => continue
+        }
+        if !name.trim().is_empty() {
+            out.push(name)
+        }
+    }
+    out
+}
+
+pub fn is_allowed_in_project(tool_name: str) -> bool needs { std.sys.Fs } {
+    let list = load_project_allows()
+    for item in list {
+        if item == tool_name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn save_project_allow(tool_name: str) needs { std.sys.Fs } fails { ToolError } {
+    let list = load_project_allows()
+    let exists = list.contains(tool_name)
+    if !exists {
+        list.push(tool_name.clone())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"scope\":\"project\",\"allow_project\":[")
+    for i in 0u64..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str_with(mut out, list[i], std.json.PutStrOptions {})
+    }
+    out.push_str("]}\n")
+    let json = out.to_str() ?? "{\"scope\":\"project\",\"allow_project\":[]}\n"
+    let _ = write_file(PERMISSIONS_PATH, json)?
+}
+
+priv fn truncate_preview(s: str, limit: u64) -> str {
+    if s.len() <= limit {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(limit)
+    let head: view str = s[0..cut]
+    "${head}..."
+}
+
+pub fn build_approval_request(tool_name: str, args_json: str) -> ApprovalRequest {
+    let raw = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let reason = cur.str_or("reason", "") ?? ""
+    let kind = pipeline_kind_for(tool_name)
+
+    let details = if tool_name == "run_cmd" {
+        let cmd = cur.str_or("command", "") ?? ""
+        let cwd = cur.str_or("cwd", "") ?? ""
+        if cwd.is_empty() {
+            "Command: ${cmd}"
+        } else {
+            "Command: ${cmd}\nWorking dir: ${cwd}"
+        }
+    } else if tool_name == "create_tool" {
+        let name = cur.str_or("name", "") ?? ""
+        let runtime = cur.str_or("runtime", "python3") ?? "python3"
+        let desc = cur.str_or("description", "") ?? ""
+        "Tool: ${name} (${runtime})\nDescription: ${desc}\nDestination: .blood-ide/tools/"
+    } else if tool_name == "create_skill" {
+        let name = cur.str_or("name", "") ?? ""
+        let desc = cur.str_or("description", "") ?? ""
+        "Skill: ${name}\nDescription: ${desc}\nDestination: .blood-ide/skills/${name}.md"
+    } else if tool_name == "register_mcp" {
+        let name = cur.str_or("name", "") ?? ""
+        let cmd = cur.str_or("command", "") ?? ""
+        let desc = cur.str_or("description", "") ?? ""
+        "MCP Server: ${name}\nCommand: ${cmd}\nDescription: ${desc}\nConfig: .blood-ide/mcp.json"
+    } else if tool_name == "invoke_custom_tool" {
+        let name = cur.str_or("name", "") ?? ""
+        let payload = cur.str_or("args_json", "{}") ?? "{}"
+        "Custom tool: ${name}\nInput: ${truncate_preview(payload, 180)}"
+    } else if tool_name == "write_file" {
+        let path = cur.str_or("path", "") ?? ""
+        let content = cur.str_or("content", "") ?? ""
+        "Write file: ${path} (${content.len()} bytes)"
+    } else if tool_name == "edit_file" {
+        let path = cur.str_or("path", "") ?? ""
+        let old_t = cur.str_or("old_text", "") ?? ""
+        let new_t = cur.str_or("new_text", "") ?? ""
+        "Edit file: ${path}\nReplace: ${truncate_preview(old_t, 80)}\nWith: ${truncate_preview(new_t, 80)}"
+    } else {
+        truncate_preview(args_json, 220)
+    }
+
+    let explanation = if !reason.trim().is_empty() {
+        reason.trim()
+    } else if tool_name == "create_tool" {
+        "The agent wants to create a new reusable tool inside this project's .blood-ide/tools/ folder."
+    } else if tool_name == "create_skill" {
+        "The agent wants to save a new reusable skill guide inside .blood-ide/skills/."
+    } else if tool_name == "register_mcp" {
+        "The agent wants to register an MCP server configuration in .blood-ide/mcp.json."
+    } else if tool_name == "run_cmd" {
+        "The agent wants to execute a shell or toolchain command in this workspace."
+    } else if tool_name == "write_file" {
+        "The agent wants to create or overwrite a file in this workspace."
+    } else if tool_name == "edit_file" {
+        "The agent wants to patch an existing file in this workspace."
+    } else {
+        "The agent wants to run '${tool_name}'."
+    }
+
+    ApprovalRequest {
+        tool_name: tool_name.clone(),
+        pipeline_kind: kind,
+        explanation,
+        details,
+    }
+}
+
+test "project permissions persist and match per tool under MemFs" {
+    provide { std.sys.MemFs } {
+        assert requires_approval("create_tool")
+        assert requires_approval("run_cmd")
+        assert !requires_approval("read_file")
+        assert !is_allowed_in_project("create_tool")
+        save_project_allow("create_tool")?
+        assert is_allowed_in_project("create_tool")
+        assert !is_allowed_in_project("run_cmd")
+    }
+}
+
+test "build_approval_request extracts explanation and details" {
+    let req = build_approval_request(
+        "create_tool",
+        "{\"name\":\"esp32_flash\",\"runtime\":\"python3\",\"description\":\"Flash ESP32 board\",\"reason\":\"Need esptool wrapper for ESP32-S3\"}",
+    )
+    assert req.pipeline_kind.contains("Creation Pipeline")
+    assert req.explanation == "Need esptool wrapper for ESP32-S3"
+    assert req.details.contains("esp32_flash")
+}

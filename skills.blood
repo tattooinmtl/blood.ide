@@ -1,0 +1,361 @@
+namespace blood_minimax_harness
+
+pub const SKILLS_DIR: str = ".blood-ide/skills"
+pub const TOOLS_DIR: str = ".blood-ide/tools"
+pub const MCP_CONFIG_PATH: str = ".blood-ide/mcp.json"
+
+priv fn builtin_skill_names() -> Vec<str> {
+    [
+        "esp32",
+        "arduino",
+        "raspberry-pi",
+        "fullstack-web-db",
+        "gamedev",
+        "self-extend",
+    ]
+}
+
+priv fn builtin_skill_body(name: str) -> Option<str> {
+    if name == "esp32" {
+        return .Some("""
+# Skill: ESP32 / ESP-IDF / esptool / PlatformIO
+
+## Capabilities
+- Detect connected ESP32 / ESP32-S3 / ESP32-C3 boards (Linux: `/dev/ttyUSB*`, `/dev/ttyACM*`; Windows: `COM*` via `mode` or `python -m serial.tools.list_ports`).
+- Install missing toolchains on demand (always explain clearly when requesting permission): `pip install esptool mpremote pyserial`, `pip install platformio`, or `arduino-cli core install esp32:esp32`.
+- Build & flash firmware with `pio run -t upload`, `idf.py build flash monitor`, `arduino-cli compile --fqbn esp32:esp32:esp32`, or `esptool.py --chip auto write_flash`.
+- If a board-specific helper or sensor debugger is missing, invent a Python tool via `create_tool`.
+""")
+    }
+    if name == "arduino" {
+        return .Some("""
+# Skill: Arduino (.ino) & arduino-cli
+
+## Workflow
+- Check `arduino-cli version`; if missing, install via official installer or winget/brew/curl after user approval.
+- Discover boards: `arduino-cli board list`.
+- Install cores (`arduino-cli core install arduino:avr`, `arduino:samd`, `esp32:esp32`, `rp2040:rp2040`) and libraries (`arduino-cli lib install <lib>`).
+- Remember sketch folder name must match `<sketch>.ino`.
+- Compile: `arduino-cli compile --fqbn <FQBN> <sketch_dir>` and upload: `arduino-cli upload -p <PORT> --fqbn <FQBN> <sketch_dir>`.
+""")
+    }
+    if name == "raspberry-pi" {
+        return .Some("""
+# Skill: Raspberry Pi (Pi 4 / Pi 5 / Zero / Pico)
+
+## Workflow
+- For Raspberry Pi OS (Linux SBC): write Python (`gpiozero`, `lgpio`, `smbus2`, `spidev`, `pyserial`) or C/Rust/Blood services, deploy via `ssh`/`scp`, and manage daemons with `systemd`.
+- For Raspberry Pi Pico (RP2040/RP2350): use MicroPython (`mpremote`), Arduino RP2040 core, or Pico C/C++ SDK (`cmake` + `picotool`).
+- Create custom SSH/deploy/GPIO diagnostic scripts via `create_tool` whenever needed.
+""")
+    }
+    if name == "fullstack-web-db" {
+        return .Some("""
+# Skill: Full-Stack Websites, Apps & Databases
+
+## Workflow
+- Scaffold frontend (HTML/CSS/JS, Vite, React, Next.js, Tailwind) and backend (Node/Express/Fastify, Python FastAPI, Go, Rust, or Blood HTTP).
+- Databases: SQLite, PostgreSQL, DuckDB, Redis, Prisma/Drizzle/SQL migrations.
+- Always run typecheck, lint, build, and automated API/UI tests via `run_cmd` before finishing.
+""")
+    }
+    if name == "gamedev" {
+        return .Some("""
+# Skill: Game Development (2D & 3D)
+
+## Workflow
+- Web 2D/3D: HTML5 Canvas, Three.js / WebGL / WebGPU, Phaser, PixiJS with fixed-timestep physics, input handling, Web Audio synthesis, and procedural assets.
+- Engine / Native: Godot (GDScript/C#), Pygame, Bevy, SDL2, or Blood `pkg/ui`.
+- Keep a clean playable build with HUD, restart loop, and smoke tests.
+""")
+    }
+    if name == "self-extend" {
+        return .Some("""
+# Skill: Self-Extending Blood.ide (Tools, Skills & MCP)
+
+## When you hit a missing capability or unknown board/SDK
+1. Use `web_search` and `web_fetch` to research official docs, CLI flags, or MCP servers.
+2. Use `create_skill` to save the new playbook to `.blood-ide/skills/<name>.md` for future turns.
+3. Use `create_tool` to write a reusable Python/shell/Node script in `.blood-ide/tools/` and invoke it via `invoke_custom_tool`.
+4. Use `register_mcp` to add an MCP server to `.blood-ide/mcp.json`.
+5. Always supply a clear `reason` explaining what you are creating/installing and why so the user can approve it.
+""")
+    }
+    .None
+}
+
+priv fn sanitize_slug(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(raw.trim())
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if ok {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn list_all_skills() -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for name in builtin_skill_names() {
+        lines.push("builtin  ${name}")
+    }
+    let custom = try {
+        std.sys.Fs.list(SKILLS_DIR)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for entry in custom {
+        if entry.kind == .File && entry.name.ends_with(".md") {
+            let cut = entry.name.len() - 3
+            let stem: view str = entry.name[0..cut]
+            lines.push("project  ${stem}")
+        }
+    }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+@derive(std.Eq, std.Show)
+pub struct CustomToolSpec {
+    name: str,
+    runtime: str,
+    description: str,
+    code: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct McpServerSpec {
+    name: str,
+    command: str,
+    args_csv: str,
+    description: str,
+}
+
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn load_skill_by_name(name: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let slug = sanitize_slug(name)
+    if slug.is_empty() {
+        fail .BadArgs { detail: "load_skill requires a valid alphanumeric skill 'name'" }
+    }
+    let project_path = "${SKILLS_DIR}/${slug}.md"
+    if read_optional_text(project_path) is .Some(from_disk) {
+        if !from_disk.is_empty() {
+            return from_disk
+        }
+    }
+    if builtin_skill_body(slug) is .Some(body) {
+        return body
+    }
+    fail .BadArgs { detail: "skill '${slug}' not found (use list_skills or create_skill)" }
+}
+
+pub fn create_project_skill(name: str, description: str, content: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let slug = sanitize_slug(name)
+    if slug.is_empty() {
+        fail .BadArgs { detail: "create_skill requires a valid alphanumeric 'name'" }
+    }
+    if content.trim().is_empty() {
+        fail .BadArgs { detail: "create_skill requires non-empty 'content'" }
+    }
+    let header = if description.trim().is_empty() {
+        "# Skill: ${slug}\n\n"
+    } else {
+        "# Skill: ${slug}\n\n> ${description}\n\n"
+    }
+    let full = "${header}${content}"
+    let path = "${SKILLS_DIR}/${slug}.md"
+    let _ = write_file(path, full)?
+    "saved skill '${slug}' to ${path}"
+}
+
+priv fn runtime_extension(runtime: str) -> str {
+    if runtime == "python3" || runtime == "python" {
+        "py"
+    } else if runtime == "node" {
+        "mjs"
+    } else {
+        "sh"
+    }
+}
+
+pub fn create_custom_tool(spec: CustomToolSpec) -> str needs { std.sys.Fs } fails { ToolError } {
+    let slug = sanitize_slug(spec.name)
+    if slug.is_empty() {
+        fail .BadArgs { detail: "create_tool requires a valid alphanumeric 'name'" }
+    }
+    if spec.code.trim().is_empty() {
+        fail .BadArgs { detail: "create_tool requires non-empty 'code'" }
+    }
+    let rt = if spec.runtime.trim().is_empty() { "python3" } else { spec.runtime.trim() }
+    let ext = runtime_extension(rt)
+    let script_path = "${TOOLS_DIR}/${slug}.${ext}"
+    let meta_path = "${TOOLS_DIR}/${slug}.json"
+    let _ = write_file(script_path, spec.code)?
+
+    let meta = std.bytes.Bytes.new()
+    meta.push_str("{\"name\":")
+    std.json.push_str_with(mut meta, slug, std.json.PutStrOptions {})
+    meta.push_str(",\"runtime\":")
+    std.json.push_str_with(mut meta, rt, std.json.PutStrOptions {})
+    meta.push_str(",\"script\":")
+    std.json.push_str_with(mut meta, script_path, std.json.PutStrOptions {})
+    meta.push_str(",\"description\":")
+    std.json.push_str_with(mut meta, spec.description, std.json.PutStrOptions {})
+    meta.push_str("}\n")
+    let meta_str = meta.to_str() ?? "{}\n"
+    let _ = write_file(meta_path, meta_str)?
+    "created custom tool '${slug}' (${rt}) at ${script_path}"
+}
+
+pub fn register_mcp_server(spec: McpServerSpec) -> str needs { std.sys.Fs } fails { ToolError } {
+    let slug = sanitize_slug(spec.name)
+    if slug.is_empty() || spec.command.trim().is_empty() {
+        fail .BadArgs { detail: "register_mcp requires non-empty 'name' and 'command'" }
+    }
+    let existing = read_optional_text(MCP_CONFIG_PATH) ?? ""
+    let entry = std.bytes.Bytes.new()
+    entry.push_str("{\"name\":")
+    std.json.push_str_with(mut entry, slug, std.json.PutStrOptions {})
+    entry.push_str(",\"command\":")
+    std.json.push_str_with(mut entry, spec.command.trim(), std.json.PutStrOptions {})
+    entry.push_str(",\"args\":")
+    std.json.push_str_with(mut entry, spec.args_csv.trim(), std.json.PutStrOptions {})
+    entry.push_str(",\"description\":")
+    std.json.push_str_with(mut entry, spec.description.trim(), std.json.PutStrOptions {})
+    entry.push_str("}")
+    let entry_str = entry.to_str() ?? "{}"
+
+    let updated = if existing.trim().is_empty() {
+        "{\"servers\":[${entry_str}]}\n"
+    } else if existing.contains("]}") {
+        existing.replace("]}", ",${entry_str}]}")
+    } else {
+        "{\"servers\":[${entry_str}]}\n"
+    }
+    let _ = write_file(MCP_CONFIG_PATH, updated)?
+    "registered MCP server '${slug}' in ${MCP_CONFIG_PATH}"
+}
+
+pub fn list_custom_tools_and_mcp() -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let entries = try {
+        std.sys.Fs.list(TOOLS_DIR)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".json") {
+            let p = "${TOOLS_DIR}/${e.name}"
+            if read_optional_text(p) is .Some(body) {
+                if !body.is_empty() {
+                    lines.push("tool  ${body.trim()}")
+                }
+            }
+        }
+    }
+    if read_optional_text(MCP_CONFIG_PATH) is .Some(mcp) {
+        if !mcp.trim().is_empty() {
+            lines.push("mcp   ${mcp.trim()}")
+        }
+    }
+    if lines.is_empty() {
+        return "(no custom tools or MCP servers registered yet; use create_tool or register_mcp)"
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn invoke_custom_tool_by_name(
+    name: str,
+    args_json: str,
+    timeout_ns: u64,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let slug = sanitize_slug(name)
+    if slug.is_empty() {
+        fail .BadArgs { detail: "invoke_custom_tool requires a valid 'name'" }
+    }
+    let meta_path = "${TOOLS_DIR}/${slug}.json"
+    let meta_text = try {
+        std.sys.Fs.read_text(meta_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .BadArgs { detail: "custom tool '${slug}' not found at ${meta_path}" }
+        std.Malformed { .. } => fail .Io { detail: "invalid UTF-8 in ${meta_path}" }
+    }
+    let raw = std.bytes.of_str(meta_text)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let runtime = cur.str_or("runtime", "python3") ?? "python3"
+    let script = cur.str_or("script", "") ?? ""
+    if script.is_empty() {
+        fail .BadArgs { detail: "custom tool '${slug}' metadata missing 'script'" }
+    }
+    let cmd = std.sys.command(runtime)
+    cmd.args = [script]
+    cmd.timeout_ns = timeout_ns
+    let child = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        e => fail .Io { detail: "failed to spawn custom tool '${slug}': $e" }
+    }
+    let payload_bytes = std.bytes.of_str(args_json)
+    let _ = try {
+        child.write_all(payload_bytes.view_of())?
+    } catch {
+        e => {
+            child.abort()
+            fail .Io { detail: "failed writing input to custom tool '${slug}': $e" }
+        }
+    }
+    let out = try {
+        child.close()?
+    } catch {
+        e => fail .Io { detail: "custom tool '${slug}' failed: $e" }
+    }
+    format_process_output(out)
+}
+
+test "built-in and project skills load cleanly under MemFs" {
+    provide { std.sys.MemFs } {
+        let all = list_all_skills()
+        assert all.contains("esp32")
+        assert all.contains("arduino")
+        assert all.contains("raspberry-pi")
+        let esp = load_skill_by_name("esp32")?
+        assert esp.contains("esptool")
+        let _ = create_project_skill("stm32", "STM32Cube & OpenOCD", "Use openocd and arm-none-eabi-gcc.")?
+        let stm = load_skill_by_name("stm32")?
+        assert stm.contains("openocd")
+    }
+}
+
+test "create_tool and register_mcp persist metadata under MemFs" {
+    provide { std.sys.MemFs } {
+        let _ = create_custom_tool(CustomToolSpec {
+            name: "board_scan",
+            runtime: "python3",
+            description: "Scan serial ports",
+            code: "print('ok')",
+        })?
+        let _ = register_mcp_server(McpServerSpec {
+            name: "esp_mcp",
+            command: "npx",
+            args_csv: "-y esp32-mcp",
+            description: "ESP32 MCP bridge",
+        })?
+        let listed = list_custom_tools_and_mcp()
+        assert listed.contains("board_scan")
+        assert listed.contains("esp_mcp")
+    }
+}

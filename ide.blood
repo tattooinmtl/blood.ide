@@ -33,6 +33,9 @@ pub enum IdeMsg {
     FileOpened { path: str, content: str, err: str },
     FileSaved { path: str, err: str },
     ModelsDiscovered { models: Vec<ModelInfo>, active_model: str, err: str },
+    ApprovalNeeded { req: ApprovalRequest },
+    ApprovalDecided { choice: ApprovalChoice },
+    ApprovalSubmitOther,
     ToolNotice { text: str },
     AgentReply { text: str, err: str },
 }
@@ -69,6 +72,9 @@ pub struct IdeState {
     busy: bool = false,
     status_text: str = "Ready",
     show_model_picker: bool = false,
+    pending_approval: Option<ApprovalRequest> = .None,
+    approval_other_input: tui.TextInputState,
+    pending_approval_choice: Option<ApprovalChoice> = .None,
     pending_jobs: Vec<WorkerJob> = [],
 }
 
@@ -97,6 +103,7 @@ pub fn new_ide_state(move config: Config) -> IdeState {
         input: tui.TextInputState.single_line(),
         busy: false,
         status_text: initial_status,
+        approval_other_input: tui.TextInputState.single_line(),
     }
 }
 
@@ -385,6 +392,46 @@ pub fn draw_ide(mut s: IdeState, mut v: tui.View<IdeMsg>) {
                 }
             }
         }
+
+        if s.pending_approval is .Some(req) {
+            tui.kit.modal(mut v, "approval_modal", "Permission Required — ${req.pipeline_kind}") { mut v =>
+                v.col(tui.Box { width: .Fixed { cells: 74 }, gap: 1 }) { mut v =>
+                    v.text("Why the agent is asking:", .{ foreground: tui.Color.hex(0xe0af68), bold: true })
+                    v.text(req.explanation, .{ wrap: true })
+                    v.text("Request details (${req.tool_name}):", .{ foreground: tui.Color.hex(0x7dcfff), bold: true })
+                    v.text(req.details, .{ wrap: true, dim: true })
+                    v.col(tui.Box { gap: 1, padding: .xy(0, 1) }) { mut v =>
+                        v.button(
+                            "approve_project_btn",
+                            "[1] Always allow (just in this project)",
+                            .ApprovalDecided { choice: .AllowAlwaysProject },
+                        )
+                        v.button(
+                            "approve_once_btn",
+                            "[2] Allow just once",
+                            .ApprovalDecided { choice: .AllowOnce },
+                        )
+                        v.button(
+                            "approve_reject_btn",
+                            "[3] Reject",
+                            .ApprovalDecided { choice: .Reject },
+                        )
+                    }
+                    v.text("[4] Other — write your own response (Enter to send):", .{ foreground: tui.Color.hex(0x9ece6a), bold: true })
+                    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+                        v.box(tui.Box { width: .Fill, height: .Fixed { cells: 3 }, border: .Rounded }) { mut v =>
+                            tui.text_input(
+                                mut v,
+                                "approval_other_box",
+                                mut s.approval_other_input,
+                                "Type custom instructions for the agent...",
+                            )
+                        }
+                        v.button("approve_other_btn", "Send Other", .ApprovalSubmitOther)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -576,6 +623,29 @@ pub fn update_ide(mut s: IdeState, move msg: IdeMsg) -> tui.Action {
             }
             .Redraw
         }
+        .ApprovalNeeded { req } => {
+            s.pending_approval = .Some(req)
+            s.approval_other_input.clear()
+            s.status_text = "Waiting for your permission..."
+            .Redraw
+        }
+        .ApprovalDecided { choice } => {
+            s.pending_approval = .None
+            s.approval_other_input.clear()
+            s.pending_approval_choice = .Some(choice)
+            s.status_text = "Resuming agent..."
+            .Redraw
+        }
+        .ApprovalSubmitOther => {
+            let custom = s.approval_other_input.text().trim()
+            if !custom.is_empty() {
+                s.pending_approval = .None
+                s.approval_other_input.clear()
+                s.pending_approval_choice = .Some(.Other { response: custom })
+                s.status_text = "Sending your response to agent..."
+            }
+            .Redraw
+        }
         .ToolNotice { text } => {
             push_chat(mut s, "tool", text)
             s.status_text = "Running tools..."
@@ -600,6 +670,63 @@ pub fn update_ide(mut s: IdeState, move msg: IdeMsg) -> tui.Action {
 }
 
 pub fn handle_ide_event(mut s: IdeState, ev: terminal.Event) -> tui.Action {
+    if s.pending_approval is .Some(_) {
+        match ev {
+            .Key { code, mods, kind, .. } => {
+                if kind == terminal.KEY_RELEASE {
+                    return .None
+                }
+                if code == terminal.KEY_ESCAPE {
+                    s.pending_approval = .None
+                    s.approval_other_input.clear()
+                    s.pending_approval_choice = .Some(.Reject)
+                    s.status_text = "Rejected"
+                    return .Redraw
+                }
+                if s.approval_other_input.is_empty() && mods == 0 {
+                    if code == '1' {
+                        s.pending_approval = .None
+                        s.pending_approval_choice = .Some(.AllowAlwaysProject)
+                        s.status_text = "Allowed for this project"
+                        return .Redraw
+                    }
+                    if code == '2' {
+                        s.pending_approval = .None
+                        s.pending_approval_choice = .Some(.AllowOnce)
+                        s.status_text = "Allowed once"
+                        return .Redraw
+                    }
+                    if code == '3' {
+                        s.pending_approval = .None
+                        s.pending_approval_choice = .Some(.Reject)
+                        s.status_text = "Rejected"
+                        return .Redraw
+                    }
+                }
+                let res = s.approval_other_input.handle_key(tui.KeyEvent { code, mods, kind })
+                return match res {
+                    .Submit => {
+                        let custom = s.approval_other_input.text().trim()
+                        if !custom.is_empty() {
+                            s.pending_approval = .None
+                            s.approval_other_input.clear()
+                            s.pending_approval_choice = .Some(.Other { response: custom })
+                            s.status_text = "Sending your response..."
+                        }
+                        .Redraw
+                    }
+                    .Changed => .Redraw
+                    .Cancel => {
+                        s.approval_other_input.clear()
+                        .Redraw
+                    }
+                    .None => .None
+                }
+            }
+            _ => return .None
+        }
+    }
+
     if tui.matches_chord(tui.chord('m', terminal.MOD_CTRL), ev) {
         s.show_model_picker = !s.show_model_picker
         return .Redraw
@@ -732,7 +859,15 @@ pub fn handle_ide_event(mut s: IdeState, ev: terminal.Event) -> tui.Action {
     }
 }
 
-priv fn drain_pending_jobs(mut s: IdeState, jobs: std.sync.Channel<WorkerJob>) {
+priv fn drain_pending_jobs(
+    mut s: IdeState,
+    jobs: std.sync.Channel<WorkerJob>,
+    approval_ch: std.sync.Channel<ApprovalChoice>,
+) {
+    let maybe_choice = std.mem.take(mut s.pending_approval_choice)
+    if maybe_choice is .Some(choice) {
+        let _ = approval_ch.try_send(choice.clone())
+    }
     if s.pending_jobs.is_empty() {
         return
     }
@@ -779,6 +914,7 @@ priv fn load_file_entries(dir: str) -> Vec<FileEntry> needs { std.sys.Fs } {
 priv fn run_worker(
     jobs: std.sync.Channel<WorkerJob>,
     inbox: std.sync.Channel<IdeMsg>,
+    approval_ch: std.sync.Channel<ApprovalChoice>,
     waker: terminal.Waker,
     initial_config: Config,
 ) needs { HttpClient, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.TermWakeSys } {
@@ -881,17 +1017,30 @@ priv fn run_worker(
                         let _ = waker.wake()
                         break
                     }
-                    let step_res = try step_turn(mut agent, false)
+                    let step_res = try fetch_next_step(mut agent)
                     match step_res {
-                        .Ok(step) => {
-                            for log in step.tool_logs {
-                                let _ = inbox.send(.ToolNotice { text: log.clone() })
-                                let _ = waker.wake()
-                            }
-                            if step.done {
-                                let _ = inbox.send(.AgentReply { text: step.reply, err: "" })
+                        .Ok(pending) => {
+                            if pending.done {
+                                let _ = inbox.send(.AgentReply { text: pending.reply, err: "" })
                                 let _ = waker.wake()
                                 break
+                            }
+                            for tc in pending.tool_calls {
+                                let decision: ApprovalChoice = if requires_approval(tc.name) && !is_allowed_in_project(tc.name) {
+                                    let req = build_approval_request(tc.name, tc.arguments)
+                                    let _ = inbox.send(.ApprovalNeeded { req })
+                                    let _ = waker.wake()
+                                    let waited = try approval_ch.recv()
+                                    match waited {
+                                        .Ok(c) => c
+                                        .Err(_) => ApprovalChoice.Reject
+                                    }
+                                } else {
+                                    ApprovalChoice.AllowOnce
+                                }
+                                let log = apply_tool_call(mut agent, tc, move decision, false)
+                                let _ = inbox.send(.ToolNotice { text: log })
+                                let _ = waker.wake()
                             }
                             continue(round + 1)
                         }
@@ -932,6 +1081,8 @@ pub fn run_ide_tui() -> u8 needs {
     defer std.sync.Channel.release(inbox)
     let jobs = std.sync.Channel.new<WorkerJob>(64)
     defer std.sync.Channel.release(jobs)
+    let approval_ch = std.sync.Channel.new<ApprovalChoice>(8)
+    defer std.sync.Channel.release(approval_ch)
 
     let _ = jobs.try_send(.ListFiles { dir: "." })
     if has_api_key(state.config) {
@@ -942,7 +1093,7 @@ pub fn run_ide_tui() -> u8 needs {
     let status: i32 = 0
     scope {
         let worker_task = fork {
-            run_worker(jobs, inbox, waker, worker_cfg)
+            run_worker(jobs, inbox, approval_ch, waker, worker_cfg)
         }
         status = tui.run(
             mut rt,
@@ -953,15 +1104,16 @@ pub fn run_ide_tui() -> u8 needs {
             { mut s, mut v => draw_ide(mut s, mut v) },
             { mut s, move msg =>
                 let act = update_ide(mut s, move msg)
-                drain_pending_jobs(mut s, jobs)
+                drain_pending_jobs(mut s, jobs, approval_ch)
                 act
             },
             { mut s, ev, _ =>
                 let act = handle_ide_event(mut s, ev)
-                drain_pending_jobs(mut s, jobs)
+                drain_pending_jobs(mut s, jobs, approval_ch)
                 act
             },
         )
+        std.sync.Channel.close(approval_ch)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(inbox)
         worker_task.join()
@@ -1045,4 +1197,31 @@ test "ide displays live tool notifications in chat pane" {
     app.draw { mut v => draw_ide(mut state, mut v) }
     assert app.contains("Tool:")
     assert app.contains("grep_search")
+}
+
+test "ide 4-choice permission modal renders explanation and supports Other text response" {
+    let cfg = Config {
+        api_key: "sk-demo-12345678",
+        base_url: DEFAULT_BASE_URL,
+        model: "MiniMax-M2",
+    }
+    let state = new_ide_state(move cfg)
+    let req = build_approval_request(
+        "create_tool",
+        "{\"name\":\"esp32_flash\",\"runtime\":\"python3\",\"description\":\"Flash ESP32\",\"reason\":\"Install esptool helper for ESP32-S3\"}",
+    )
+    let _ = update_ide(mut state, .ApprovalNeeded { req })
+    let app = tui.TestApp.new<IdeMsg>(120, 36)
+    app.draw { mut v => draw_ide(mut state, mut v) }
+    assert app.contains("Permission Required")
+    assert app.contains("Install esptool helper for ESP32-S3")
+    assert app.contains("[1] Always allow (just in this project)")
+    assert app.contains("[2] Allow just once")
+    assert app.contains("[3] Reject")
+    assert app.contains("[4] Other")
+
+    state.approval_other_input.set_text("Use PlatformIO instead")
+    let _ = update_ide(mut state, .ApprovalSubmitOther)
+    assert state.pending_approval is .None
+    assert state.pending_approval_choice == .Some(.Other { response: "Use PlatformIO instead" })
 }

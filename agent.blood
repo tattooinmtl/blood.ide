@@ -1,13 +1,21 @@
 namespace blood_minimax_harness
 
-pub const SYSTEM_PROMPT: str = "You are Blood.ide, a concise and reliable AI coding assistant running in a Blood harness connected to MiniMax. Use read_file, edit_file, write_file, grep_search, list_dir, and run_cmd to inspect files, make targeted edits, search code, and run tests. Explain changes clearly and verify your work."
+pub const SYSTEM_PROMPT: str = """
+You are Blood.ide, an autonomous full-stack and embedded AI coding IDE written in Blood and powered by MiniMax.
+You can build full-stack websites, apps, databases, 2D/3D games, ESP32 (ESP-IDF/esptool/PlatformIO), Arduino (.ino / arduino-cli), and Raspberry Pi / Pico projects.
+Tools available:
+- Inspection: read_file, list_dir, grep_search, web_search, web_fetch, list_skills, load_skill, list_custom_tools
+- Creation & Execution Pipelines (require user permission unless project-allowed): write_file, edit_file, run_cmd, create_skill, create_tool, register_mcp, invoke_custom_tool
+Self-extension: If a board, SDK, CLI, or MCP server is missing, load a skill (`list_skills`/`load_skill`), search the web (`web_search`/`web_fetch`), and either install the missing tool (`run_cmd`), invent a reusable Python/shell/Node tool (`create_tool`), register an MCP server (`register_mcp`), or save a new skill (`create_skill`).
+IMPORTANT: Whenever calling any creation/modification/execution tool, ALWAYS provide a clear, honest `reason` explaining to the user what you want to do and why.
+"""
 
 pub struct AgentState {
     config: Config,
     models: Vec<ModelInfo>,
     messages: Vec<Message>,
     policy: ToolPolicy,
-    max_tool_rounds: u64 = 12,
+    max_tool_rounds: u64 = 16,
 }
 
 @derive(std.Eq, std.Show)
@@ -15,6 +23,13 @@ pub struct TurnStep {
     done: bool,
     reply: str,
     tool_logs: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PendingStep {
+    done: bool,
+    reply: str,
+    tool_calls: Vec<ToolCall>,
 }
 
 pub fn new_agent(move config: Config) -> AgentState {
@@ -84,10 +99,7 @@ priv fn summarize_tool_output(out: str) -> str {
     "${prefix}..."
 }
 
-pub fn step_turn(
-    mut state: AgentState,
-    echo_stderr: bool,
-) -> TurnStep needs { HttpClient, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MinimaxError } {
+pub fn fetch_next_step(mut state: AgentState) -> PendingStep needs { HttpClient } fails { MinimaxError } {
     let tools_schema = tool_definitions_json()
     let reply = chat_completion(state.config, state.messages, tools_schema)?
     let tool_calls = reply.tool_calls
@@ -98,27 +110,76 @@ pub fn step_turn(
         tool_calls: tool_calls.clone(),
     })
     if tool_calls.is_empty() {
-        return TurnStep { done: true, reply: content, tool_logs: [] }
+        return PendingStep { done: true, reply: content, tool_calls: [] }
+    }
+    PendingStep { done: false, reply: content, tool_calls }
+}
+
+pub fn apply_tool_call(
+    mut state: AgentState,
+    tc: ToolCall,
+    move decision: ApprovalChoice,
+    echo_stderr: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match decision {
+        .AllowAlwaysProject => {
+            let saved = try save_project_allow(tc.name)
+            if saved is .Err(e) && echo_stderr {
+                std.sys.Stdio.eprintln("[warn] could not save project permission: ${format_tool_error(e)}")
+            }
+        }
+        .AllowOnce => {}
+        .Reject => {
+            let msg = "USER REJECTED '${tc.name}'. Do not repeat this action without asking or proposing an alternative."
+            state.messages.push(Message {
+                role: "tool",
+                content: msg,
+                tool_call_id: tc.id.clone(),
+            })
+            return "${tc.name} -> [REJECTED by user]"
+        }
+        .Other { response } => {
+            let msg = "USER RESPONSE (instead of executing '${tc.name}'): ${response}"
+            state.messages.push(Message {
+                role: "tool",
+                content: msg,
+                tool_call_id: tc.id.clone(),
+            })
+            return "${tc.name} -> [USER RESPONSE: ${response}]"
+        }
+    }
+
+    if echo_stderr {
+        std.sys.Stdio.eprintln("[tool] ${tc.name}(${tc.arguments})")
+    }
+    let tool_out = try {
+        execute_tool(tc.name, tc.arguments, state.policy)?
+    } catch {
+        e => "ERROR: ${format_tool_error(e)}"
+    }
+    let summary = summarize_tool_output(tool_out)
+    state.messages.push(Message {
+        role: "tool",
+        content: tool_out,
+        tool_call_id: tc.id.clone(),
+    })
+    "${tc.name}(${tc.arguments})\n  -> ${summary}"
+}
+
+pub fn step_turn(
+    mut state: AgentState,
+    echo_stderr: bool,
+) -> TurnStep needs { HttpClient, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MinimaxError } {
+    let pending = fetch_next_step(mut state)?
+    if pending.done {
+        return TurnStep { done: true, reply: pending.reply, tool_logs: [] }
     }
     let logs: Vec<str> = []
-    for tc in tool_calls {
-        if echo_stderr {
-            std.sys.Stdio.eprintln("[tool] ${tc.name}(${tc.arguments})")
-        }
-        let tool_out = try {
-            execute_tool(tc.name, tc.arguments, state.policy)?
-        } catch {
-            e => "ERROR: ${format_tool_error(e)}"
-        }
-        let summary = summarize_tool_output(tool_out)
-        logs.push("${tc.name}(${tc.arguments})\n  -> ${summary}")
-        state.messages.push(Message {
-            role: "tool",
-            content: tool_out,
-            tool_call_id: tc.id.clone(),
-        })
+    for tc in pending.tool_calls {
+        let log = apply_tool_call(mut state, tc, .AllowOnce, echo_stderr)
+        logs.push(log)
     }
-    TurnStep { done: false, reply: content, tool_logs: logs }
+    TurnStep { done: false, reply: pending.reply, tool_logs: logs }
 }
 
 pub fn run_turn(

@@ -227,8 +227,65 @@ pub fn grep_search(pattern: str, root_path: str, max_results: u64) -> str needs 
     std.text.join(matches, "\n")
 }
 
+pub fn web_fetch(url: str, max_bytes: u64) -> str needs { std.sys.Process } fails { ToolError } {
+    let trimmed = url.trim()
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        fail .BadArgs { detail: "web_fetch requires an http:// or https:// URL" }
+    }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-fsSL", "--connect-timeout", "10", "--max-time", "25", trimmed.clone()]
+    let output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => fail .Io { detail: "web_fetch failed: ${output.stderr.trim()}" }
+        std.sys.IoError { .. } => fail .Io { detail: "failed to spawn curl for web_fetch" }
+    }
+    let limit = if max_bytes == 0 { 32768 } else { max_bytes }
+    if output.stdout.len() > limit {
+        let cut = output.stdout.floor_char_boundary(limit)
+        let prefix: view str = output.stdout[0..cut]
+        return "${prefix}\n... [truncated at ${cut} bytes]"
+    }
+    output.stdout
+}
+
+pub fn web_search(query: str) -> str needs { std.sys.Process } fails { ToolError } {
+    let q = query.trim()
+    if q.is_empty() {
+        fail .BadArgs { detail: "web_search requires a non-empty 'query'" }
+    }
+    let cmd = std.sys.command("curl")
+    cmd.args = [
+        "-fsSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "--get",
+        "--data-urlencode",
+        "q=${q}",
+        "https://html.duckduckgo.com/html/",
+    ]
+    let output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => fail .Io { detail: "web_search failed: ${output.stderr.trim()}" }
+        std.sys.IoError { .. } => fail .Io { detail: "failed to spawn curl for web_search" }
+    }
+    let text = output.stdout
+    let limit: u64 = 16384
+    if text.len() > limit {
+        let cut = text.floor_char_boundary(limit)
+        let prefix: view str = text[0..cut]
+        return "${prefix}\n... [truncated web_search output]"
+    }
+    text
+}
+
 pub fn tool_definitions_json() -> str {
-    "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 text file from disk.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read.\"}},\"required\":[\"path\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write UTF-8 text content to a file, creating parent directories if needed.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Destination file path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content to write.\"}},\"required\":[\"path\",\"content\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace an exact substring in a UTF-8 text file without rewriting the whole file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit.\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact text to find.\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences instead of only the first.\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"grep_search\",\"description\":\"Recursively search UTF-8 text files for lines containing a substring.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Substring to search for.\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search (defaults to '.').\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum matching lines to return (default 50).\"}},\"required\":[\"pattern\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"description\":\"List files and subdirectories in a directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (defaults to current directory).\"}},\"required\":[]}}},{\"type\":\"function\",\"function\":{\"name\":\"run_cmd\",\"description\":\"Execute a shell command via /bin/sh -c and return exit code, stdout, and stderr.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional working directory.\"}},\"required\":[\"command\"]}}}]"
+    """
+[{"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file from disk.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read."}},"required":["path"]}}},{"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 text file (opens Creation Pipeline approval).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"reason":{"type":"string","description":"Clear explanation for the user about what this file does and why."}},"required":["path","content","reason"]}}},{"type":"function","function":{"name":"edit_file","description":"Replace an exact substring in a UTF-8 text file (opens Modification Pipeline approval).","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"},"reason":{"type":"string","description":"Clear explanation for the user about this edit."}},"required":["path","old_text","new_text","reason"]}}},{"type":"function","function":{"name":"grep_search","description":"Recursively search UTF-8 text files for lines containing a substring.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"max_results":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"list_dir","description":"List files and subdirectories in a directory.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":[]}}},{"type":"function","function":{"name":"run_cmd","description":"Execute a shell or toolchain install/build/flash command via /bin/sh -c (opens Execution Pipeline approval).","parameters":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"reason":{"type":"string","description":"Clear explanation for the user about what this command does and why."}},"required":["command","reason"]}}},{"type":"function","function":{"name":"web_search","description":"Search the web for documentation, hardware board SDKs, libraries, or solutions.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},{"type":"function","function":{"name":"web_fetch","description":"Fetch a web page or documentation URL over HTTP/HTTPS.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},{"type":"function","function":{"name":"list_skills","description":"List all built-in and project skills (e.g. esp32, arduino, raspberry-pi, fullstack-web-db, gamedev, self-extend).","parameters":{"type":"object","properties":{},"required":[]}}},{"type":"function","function":{"name":"load_skill","description":"Load a skill playbook by name (checks .blood-ide/skills/ first, then built-ins).","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},{"type":"function","function":{"name":"create_skill","description":"Create a new reusable skill playbook in .blood-ide/skills/<name>.md (opens Creation Pipeline approval).","parameters":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"content":{"type":"string"},"reason":{"type":"string","description":"Clear explanation for the user about why this skill is being created."}},"required":["name","content","reason"]}}},{"type":"function","function":{"name":"create_tool","description":"Invent and save a new runnable custom tool script (python3, sh, or node) in .blood-ide/tools/ (opens Creation Pipeline approval).","parameters":{"type":"object","properties":{"name":{"type":"string"},"runtime":{"type":"string","description":"python3, sh, or node"},"description":{"type":"string"},"code":{"type":"string"},"reason":{"type":"string","description":"Clear explanation for the user about what this custom tool does and why it is needed."}},"required":["name","runtime","description","code","reason"]}}},{"type":"function","function":{"name":"register_mcp","description":"Register a new MCP server in .blood-ide/mcp.json (opens Creation Pipeline approval).","parameters":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"string"},"description":{"type":"string"},"reason":{"type":"string","description":"Clear explanation for the user about this MCP server and why it is needed."}},"required":["name","command","description","reason"]}}},{"type":"function","function":{"name":"list_custom_tools","description":"List all custom tools created in .blood-ide/tools/ and registered MCP servers.","parameters":{"type":"object","properties":{},"required":[]}}},{"type":"function","function":{"name":"invoke_custom_tool","description":"Run a previously created custom tool from .blood-ide/tools/ (opens Execution Pipeline approval).","parameters":{"type":"object","properties":{"name":{"type":"string"},"args_json":{"type":"string"},"reason":{"type":"string","description":"Clear explanation for the user about why you are running this custom tool."}},"required":["name","reason"]}}}]
+"""
 }
 
 pub fn execute_tool(
@@ -317,6 +374,111 @@ pub fn execute_tool(
             e => fail .BadArgs { detail: "run_cmd invalid 'cwd': $e" }
         }
         return run_cmd(command, cwd, policy.cmd_timeout_ns)?
+    }
+    if name == "web_fetch" {
+        let url = try {
+            cur.field("url")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "web_fetch missing string 'url': $e" }
+        }
+        return web_fetch(url, 32768)?
+    }
+    if name == "web_search" {
+        let query = try {
+            cur.field("query")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "web_search missing string 'query': $e" }
+        }
+        return web_search(query)?
+    }
+    if name == "list_skills" {
+        return list_all_skills()
+    }
+    if name == "load_skill" {
+        let skill_name = try {
+            cur.field("name")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "load_skill missing string 'name': $e" }
+        }
+        return load_skill_by_name(skill_name)?
+    }
+    if name == "create_skill" {
+        if !policy.allow_write {
+            fail .PermissionDenied { tool: "create_skill", reason: "filesystem writes are disabled by policy" }
+        }
+        let skill_name = try {
+            cur.field("name")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "create_skill missing string 'name': $e" }
+        }
+        let desc = cur.str_or("description", "") ?? ""
+        let content = try {
+            cur.field("content")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "create_skill missing string 'content': $e" }
+        }
+        return create_project_skill(skill_name, desc, content)?
+    }
+    if name == "create_tool" {
+        if !policy.allow_write {
+            fail .PermissionDenied { tool: "create_tool", reason: "filesystem writes are disabled by policy" }
+        }
+        let tool_name = try {
+            cur.field("name")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "create_tool missing string 'name': $e" }
+        }
+        let runtime = cur.str_or("runtime", "python3") ?? "python3"
+        let desc = cur.str_or("description", "") ?? ""
+        let code = try {
+            cur.field("code")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "create_tool missing string 'code': $e" }
+        }
+        return create_custom_tool(CustomToolSpec {
+            name: tool_name,
+            runtime,
+            description: desc,
+            code,
+        })?
+    }
+    if name == "register_mcp" {
+        if !policy.allow_write {
+            fail .PermissionDenied { tool: "register_mcp", reason: "filesystem writes are disabled by policy" }
+        }
+        let mcp_name = try {
+            cur.field("name")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "register_mcp missing string 'name': $e" }
+        }
+        let command = try {
+            cur.field("command")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "register_mcp missing string 'command': $e" }
+        }
+        let args = cur.str_or("args", "") ?? ""
+        let desc = cur.str_or("description", "") ?? ""
+        return register_mcp_server(McpServerSpec {
+            name: mcp_name,
+            command,
+            args_csv: args,
+            description: desc,
+        })?
+    }
+    if name == "list_custom_tools" {
+        return list_custom_tools_and_mcp()
+    }
+    if name == "invoke_custom_tool" {
+        if !policy.allow_shell {
+            fail .PermissionDenied { tool: "invoke_custom_tool", reason: "shell execution is disabled by policy" }
+        }
+        let tool_name = try {
+            cur.field("name")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "invoke_custom_tool missing string 'name': $e" }
+        }
+        let payload = cur.str_or("args_json", "{}") ?? "{}"
+        return invoke_custom_tool_by_name(tool_name, payload, policy.cmd_timeout_ns)?
     }
     fail .UnknownTool { name: name.clone() }
 }
