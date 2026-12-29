@@ -1,35 +1,55 @@
 # Blood.ide Windows Installer (PowerShell)
-# Builds blood-ide.exe and configures `blood` (with no args) to launch Blood.ide
-# while forwarding compiler subcommands (`blood test`, `blood build`, etc.) to the Blood compiler.
+# 1. Auto-installs the Blood compiler if blood.exe is missing.
+# 2. Builds blood-ide.exe from this repository.
+# 3. Configures `blood` (no args) to launch Blood.ide while forwarding compiler
+#    subcommands (`blood test`, `blood build`, etc.) to the Blood compiler.
 $ErrorActionPreference = "Stop"
 
 $RepoDir = Split-Path -Parent $PSScriptRoot
 $InstallBin = Join-Path $env:LOCALAPPDATA "Blood.ide\bin"
 $IdeExe = Join-Path $InstallBin "blood-ide.exe"
-
-# Locate the real Blood compiler binary
-$RealBlood = $null
 $DefaultCompiler = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin\blood.exe"
-if (Test-Path $DefaultCompiler) {
-    $RealBlood = $DefaultCompiler
-} else {
+
+function Find-RealBlood {
+    if (Test-Path $DefaultCompiler) {
+        return $DefaultCompiler
+    }
     $Found = Get-Command blood.exe -ErrorAction SilentlyContinue
-    if ($Found) {
-        $RealBlood = $Found.Source
+    if ($Found -and $Found.Source -ne (Join-Path $InstallBin "blood.cmd")) {
+        return $Found.Source
+    }
+    return $null
+}
+
+$RealBlood = Find-RealBlood
+if (-not $RealBlood) {
+    Write-Host "Blood compiler (blood.exe) not found. Installing Blood automatically..." -ForegroundColor Yellow
+    $TmpInstaller = Join-Path $env:TEMP "blood-compiler-install.ps1"
+    Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $TmpInstaller
+    & powershell -ExecutionPolicy Bypass -File $TmpInstaller
+    if ($LASTEXITCODE -ne 0) {
+        throw "Blood compiler installation failed with exit code $LASTEXITCODE"
+    }
+    $RealBlood = Find-RealBlood
+    if (-not $RealBlood) {
+        throw "Blood installer finished, but blood.exe was not found at $DefaultCompiler"
+    }
+    $BloodBinDir = Split-Path -Parent $RealBlood
+    if ($env:Path -notlike "*$BloodBinDir*") {
+        $env:Path = "$BloodBinDir;$env:Path"
     }
 }
 
-if (-not $RealBlood) {
-    Write-Error "Blood compiler (blood.exe) not found. Install Blood first from https://blood-lang.org"
-    exit 1
-}
-
-Write-Host "Building Blood.ide using $RealBlood ..." -ForegroundColor Cyan
+Write-Host "Using Blood compiler: $RealBlood" -ForegroundColor Cyan
+Write-Host "Building Blood.ide ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $InstallBin | Out-Null
 Push-Location $RepoDir
 try {
     & $RealBlood build -o $IdeExe
     if ($LASTEXITCODE -ne 0) {
+        Write-Host ""
+        Write-Host "Note: Building native Blood binaries on Windows requires Clang 16+, lld-link, and MSVC C++ Build Tools / Windows SDK." -ForegroundColor Yellow
+        Write-Host "Install LLVM via: winget install LLVM.LLVM" -ForegroundColor Yellow
         throw "blood build failed with exit code $LASTEXITCODE"
     }
 } finally {
@@ -115,8 +135,8 @@ Set-Content -Path $PROFILE -Value $ProfileContent -Encoding UTF8
 
 Write-Host ""
 Write-Host "Blood.ide installed successfully!" -ForegroundColor Green
-Write-Host "  - Type 'blood'           -> launches Blood.ide (full-screen TUI)" -ForegroundColor White
-Write-Host "  - Type 'blood --cli'     -> launches Blood.ide (line-based CLI)" -ForegroundColor White
-Write-Host "  - Type 'blood test/build'-> forwards to the Blood compiler ($RealBlood)" -ForegroundColor White
+Write-Host "  - Type 'blood'            -> launches Blood.ide (full-screen TUI)" -ForegroundColor White
+Write-Host "  - Type 'blood --cli'      -> launches Blood.ide (line-based CLI)" -ForegroundColor White
+Write-Host "  - Type 'blood test/build' -> forwards to the Blood compiler ($RealBlood)" -ForegroundColor White
 Write-Host ""
-Write-Host "Open a new PowerShell window (or run: . `$PROFILE) to start using 'blood'." -ForegroundColor Yellow
+Write-Host "Run '. `$PROFILE' (or open a new PowerShell window), then type 'blood'." -ForegroundColor Yellow
