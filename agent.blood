@@ -1,6 +1,6 @@
 namespace blood_minimax_harness
 
-pub const SYSTEM_PROMPT: str = "You are Blood.ide, a concise and reliable AI coding assistant running in a Blood harness connected to MiniMax. Use read_file, write_file, list_dir, and run_cmd when you need to inspect files, edit code, or run tests. Explain changes clearly and verify your work."
+pub const SYSTEM_PROMPT: str = "You are Blood.ide, a concise and reliable AI coding assistant running in a Blood harness connected to MiniMax. Use read_file, edit_file, write_file, grep_search, list_dir, and run_cmd to inspect files, make targeted edits, search code, and run tests. Explain changes clearly and verify your work."
 
 pub struct AgentState {
     config: Config,
@@ -8,6 +8,13 @@ pub struct AgentState {
     messages: Vec<Message>,
     policy: ToolPolicy,
     max_tool_rounds: u64 = 12,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TurnStep {
+    done: bool,
+    reply: str,
+    tool_logs: Vec<str>,
 }
 
 pub fn new_agent(move config: Config) -> AgentState {
@@ -60,42 +67,72 @@ pub fn select_model(mut state: AgentState, selector: str) -> str fails { Minimax
     trimmed
 }
 
-pub fn run_turn(
-    mut state: AgentState,
-    user_input: str,
-) -> str needs { HttpClient, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MinimaxError } {
+pub fn begin_turn(mut state: AgentState, user_input: str) {
     state.messages.push(Message {
         role: "user",
         content: user_input.clone(),
     })
+}
+
+priv fn summarize_tool_output(out: str) -> str {
+    let trimmed = out.trim()
+    if trimmed.len() <= 120 {
+        return trimmed
+    }
+    let cut = trimmed.floor_char_boundary(120)
+    let prefix: view str = trimmed[0..cut]
+    "${prefix}..."
+}
+
+pub fn step_turn(
+    mut state: AgentState,
+    echo_stderr: bool,
+) -> TurnStep needs { HttpClient, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MinimaxError } {
     let tools_schema = tool_definitions_json()
+    let reply = chat_completion(state.config, state.messages, tools_schema)?
+    let tool_calls = reply.tool_calls
+    let content = reply.content
+    state.messages.push(Message {
+        role: "assistant",
+        content: content.clone(),
+        tool_calls: tool_calls.clone(),
+    })
+    if tool_calls.is_empty() {
+        return TurnStep { done: true, reply: content, tool_logs: [] }
+    }
+    let logs: Vec<str> = []
+    for tc in tool_calls {
+        if echo_stderr {
+            std.sys.Stdio.eprintln("[tool] ${tc.name}(${tc.arguments})")
+        }
+        let tool_out = try {
+            execute_tool(tc.name, tc.arguments, state.policy)?
+        } catch {
+            e => "ERROR: ${format_tool_error(e)}"
+        }
+        let summary = summarize_tool_output(tool_out)
+        logs.push("${tc.name}(${tc.arguments})\n  -> ${summary}")
+        state.messages.push(Message {
+            role: "tool",
+            content: tool_out,
+            tool_call_id: tc.id.clone(),
+        })
+    }
+    TurnStep { done: false, reply: content, tool_logs: logs }
+}
+
+pub fn run_turn(
+    mut state: AgentState,
+    user_input: str,
+) -> str needs { HttpClient, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MinimaxError } {
+    begin_turn(mut state, user_input)
     loop (round: u64 = 0) {
         if round >= state.max_tool_rounds {
             return "[stopped after reaching max tool rounds (${state.max_tool_rounds})]"
         }
-        let reply = chat_completion(state.config, state.messages, tools_schema)?
-        let tool_calls = reply.tool_calls
-        let content = reply.content
-        state.messages.push(Message {
-            role: "assistant",
-            content: content.clone(),
-            tool_calls: tool_calls.clone(),
-        })
-        if tool_calls.is_empty() {
-            return content
-        }
-        for tc in tool_calls {
-            std.sys.Stdio.eprintln("[tool] ${tc.name}(${tc.arguments})")
-            let tool_out = try {
-                execute_tool(tc.name, tc.arguments, state.policy)?
-            } catch {
-                e => "ERROR: ${format_tool_error(e)}"
-            }
-            state.messages.push(Message {
-                role: "tool",
-                content: tool_out,
-                tool_call_id: tc.id.clone(),
-            })
+        let step = step_turn(mut state, true)?
+        if step.done {
+            return step.reply
         }
         continue(round + 1)
     }

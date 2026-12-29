@@ -126,8 +126,109 @@ pub fn run_cmd(command: str, cwd: str, timeout_ns: u64) -> str needs { std.sys.P
     format_process_output(output)
 }
 
+pub fn edit_file(
+    path: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool,
+) -> str needs { std.sys.Fs } fails { ToolError } {
+    if path.trim().is_empty() {
+        fail .BadArgs { detail: "edit_file requires a non-empty 'path'" }
+    }
+    if old_text.is_empty() {
+        fail .BadArgs { detail: "edit_file requires a non-empty 'old_text'" }
+    }
+    let content = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "failed to read '$path'" }
+        std.Malformed { .. } => fail .Io { detail: "file '$path' is not valid UTF-8" }
+    }
+    let updated = if replace_all {
+        if !content.contains(old_text) {
+            fail .BadArgs { detail: "old_text not found in '$path'" }
+        }
+        content.replace(old_text, new_text)
+    } else {
+        let pos = try {
+            content.find(old_text)?
+        } catch {
+            std.NotFound { .. } => fail .BadArgs { detail: "old_text not found in '$path'" }
+        }
+        let before: view str = content[0..pos]
+        let after_start = pos + old_text.len()
+        let after: view str = content[after_start..content.len()]
+        "${before}${new_text}${after}"
+    }
+    try {
+        std.sys.write_text(path, updated)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { detail: "failed to write '$path'" }
+    }
+    "edited $path (${updated.len()} bytes)"
+}
+
+pub fn grep_search(pattern: str, root_path: str, max_results: u64) -> str needs { std.sys.Fs } fails { ToolError } {
+    if pattern.is_empty() {
+        fail .BadArgs { detail: "grep_search requires a non-empty 'pattern'" }
+    }
+    let start = if root_path.trim().is_empty() { "." } else { root_path.trim() }
+    let limit = if max_results == 0 { 50 } else { max_results }
+    let dirs: Vec<str> = [start.clone()]
+    let matches: Vec<str> = []
+
+    while matches.len() < limit {
+        let next_dir = (try dirs.pop()).ok()
+        let .Some(dir) = next_dir else { break }
+        let entries = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for entry in entries {
+            if matches.len() >= limit {
+                break
+            }
+            if entry.name == ".git" || entry.name == ".blood" || entry.name == "node_modules" {
+                continue
+            }
+            let full = if dir == "." {
+                entry.name.clone()
+            } else {
+                std.path.join(dir, entry.name)
+            }
+            if entry.kind == .Dir {
+                dirs.push(full)
+            } else if entry.kind == .File {
+                let text = try {
+                    std.sys.Fs.read_text(full)?
+                } catch {
+                    std.sys.IoError { .. } => continue
+                    std.Malformed { .. } => continue
+                }
+                let lines = text.lines()
+                for idx in 0u64..lines.len() {
+                    if matches.len() >= limit {
+                        break
+                    }
+                    let line = lines[idx]
+                    if line.contains(pattern) {
+                        let line_no = idx + 1
+                        matches.push("${full}:${line_no}: ${line}")
+                    }
+                }
+            }
+        }
+    }
+
+    if matches.is_empty() {
+        return "no matches found for '$pattern' in '$start'"
+    }
+    std.text.join(matches, "\n")
+}
+
 pub fn tool_definitions_json() -> str {
-    "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 text file from disk.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read.\"}},\"required\":[\"path\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write UTF-8 text content to a file, creating parent directories if needed.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Destination file path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content to write.\"}},\"required\":[\"path\",\"content\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"description\":\"List files and subdirectories in a directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (defaults to current directory).\"}},\"required\":[]}}},{\"type\":\"function\",\"function\":{\"name\":\"run_cmd\",\"description\":\"Execute a shell command via /bin/sh -c and return exit code, stdout, and stderr.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional working directory.\"}},\"required\":[\"command\"]}}}]"
+    "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a UTF-8 text file from disk.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read.\"}},\"required\":[\"path\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write UTF-8 text content to a file, creating parent directories if needed.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Destination file path.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content to write.\"}},\"required\":[\"path\",\"content\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace an exact substring in a UTF-8 text file without rewriting the whole file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit.\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact text to find.\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text.\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences instead of only the first.\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"grep_search\",\"description\":\"Recursively search UTF-8 text files for lines containing a substring.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Substring to search for.\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search (defaults to '.').\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum matching lines to return (default 50).\"}},\"required\":[\"pattern\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"description\":\"List files and subdirectories in a directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory path (defaults to current directory).\"}},\"required\":[]}}},{\"type\":\"function\",\"function\":{\"name\":\"run_cmd\",\"description\":\"Execute a shell command via /bin/sh -c and return exit code, stdout, and stderr.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional working directory.\"}},\"required\":[\"command\"]}}}]"
 }
 
 pub fn execute_tool(
@@ -160,6 +261,38 @@ pub fn execute_tool(
             e => fail .BadArgs { detail: "write_file missing string 'content': $e" }
         }
         return write_file(path, content)?
+    }
+    if name == "edit_file" {
+        if !policy.allow_write {
+            fail .PermissionDenied { tool: "edit_file", reason: "filesystem writes are disabled by policy" }
+        }
+        let path = try {
+            cur.field("path")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "edit_file missing string 'path': $e" }
+        }
+        let old_text = try {
+            cur.field("old_text")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "edit_file missing string 'old_text': $e" }
+        }
+        let new_text = try {
+            cur.field("new_text")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "edit_file missing string 'new_text': $e" }
+        }
+        let replace_all = cur.bool_or("replace_all", false) ?? false
+        return edit_file(path, old_text, new_text, replace_all)?
+    }
+    if name == "grep_search" {
+        let pattern = try {
+            cur.field("pattern")?.as_str()?
+        } catch {
+            e => fail .BadArgs { detail: "grep_search missing string 'pattern': $e" }
+        }
+        let path = cur.str_or("path", ".") ?? "."
+        let max_results = cur.u64_or("max_results", 50) ?? 50
+        return grep_search(pattern, path, max_results)?
     }
     if name == "list_dir" {
         let path = try {
@@ -199,11 +332,24 @@ test "read_file, write_file, and list_dir work under MemFs" {
     }
 }
 
+test "edit_file and grep_search work under MemFs" {
+    provide { std.sys.MemFs } {
+        let _ = write_file("/src/app.blood", "fn greet() -> str {\n    \"hello world\"\n}\n")?
+        let edited = edit_file("/src/app.blood", "hello world", "hello blood.ide", false)?
+        assert edited.contains("edited /src/app.blood")
+        let hits = grep_search("blood.ide", "/src", 10)?
+        assert hits.contains("/src/app.blood:2:")
+        assert hits.contains("hello blood.ide")
+    }
+}
+
 test "execute_tool enforces write policy" {
     provide { std.sys.MemFs, std.sys.SystemProcess } {
         let ro = ToolPolicy { allow_write: false, allow_shell: false }
         let res = try execute_tool("write_file", "{\"path\":\"/a.txt\",\"content\":\"hi\"}", ro)
         assert res is .Err(.PermissionDenied { .. })
+        let res2 = try execute_tool("edit_file", "{\"path\":\"/a.txt\",\"old_text\":\"a\",\"new_text\":\"b\"}", ro)
+        assert res2 is .Err(.PermissionDenied { .. })
     }
 }
 

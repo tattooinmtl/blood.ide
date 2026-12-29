@@ -23,13 +23,17 @@ pub struct ChatEntry {
 pub enum IdeMsg {
     SelectFile { idx: u64 },
     FocusPane { pane: IdePane },
+    ToggleEditMode,
+    SaveOpenFile,
     ToggleModelPicker,
     PickModel { idx: u64 },
     RefreshModels,
     RefreshFiles,
-    FilesLoaded { entries: Vec<FileEntry> },
-    FileOpened { path: str, lines: Vec<str>, err: str },
+    FilesLoaded { dir: str, entries: Vec<FileEntry> },
+    FileOpened { path: str, content: str, err: str },
+    FileSaved { path: str, err: str },
     ModelsDiscovered { models: Vec<ModelInfo>, active_model: str, err: str },
+    ToolNotice { text: str },
     AgentReply { text: str, err: str },
 }
 
@@ -37,6 +41,7 @@ pub enum IdeMsg {
 pub enum WorkerJob {
     ListFiles { dir: str },
     OpenFile { path: str },
+    SaveFile { path: str, content: str },
     DiscoverModels,
     SetKey { api_key: str },
     SetBase { base_url: str },
@@ -48,11 +53,15 @@ pub enum WorkerJob {
 pub struct IdeState {
     config: Config,
     models: Vec<ModelInfo>,
+    current_dir: str = ".",
     files: Vec<FileEntry>,
     selected_file_idx: u64 = 0,
     open_file_path: str = "",
     open_file_lines: Vec<str> = [],
     code_scroll: u32 = 0,
+    edit_mode: bool = false,
+    editor_dirty: bool = false,
+    editor_input: tui.TextInputState,
     chat_log: Vec<ChatEntry> = [],
     chat_scroll: u32 = 0,
     input: tui.TextInputState,
@@ -80,9 +89,10 @@ pub fn new_ide_state(move config: Config) -> IdeState {
         models: [],
         files: [],
         open_file_lines: [
-            "// Select a file from the left pane to view it here.",
-            "// Press Tab to switch panes, Ctrl+M for the model picker.",
+            "// Select a file from the left pane to view or edit it here.",
+            "// Press Tab to switch panes, Ctrl+E to edit, Ctrl+S to save, Ctrl+M for models.",
         ],
+        editor_input: tui.TextInputState.multiline(),
         chat_log: welcome,
         input: tui.TextInputState.single_line(),
         busy: false,
@@ -103,6 +113,26 @@ priv fn pane_title(label: str, active: bool) -> str {
         "* ${label}"
     } else {
         label.clone()
+    }
+}
+
+priv fn join_dir_path(base: str, name: str) -> str {
+    if base == "." || base.is_empty() {
+        name.clone()
+    } else {
+        std.path.join(base, name)
+    }
+}
+
+priv fn parent_dir_path(dir: str) -> str {
+    if dir == "." || dir.is_empty() {
+        return "."
+    }
+    let p = std.path.parent(dir) ?? "."
+    if p.is_empty() {
+        "."
+    } else {
+        p
     }
 }
 
@@ -134,6 +164,40 @@ priv fn role_color(role: str) -> tui.Color {
     }
 }
 
+priv fn activate_selected_entry(mut s: IdeState, idx: u64) {
+    if idx >= s.files.len() {
+        return
+    }
+    s.selected_file_idx = idx
+    let entry = s.files[idx]
+    if entry.is_dir {
+        let next_dir = if entry.name == ".." {
+            parent_dir_path(s.current_dir)
+        } else {
+            join_dir_path(s.current_dir, entry.name)
+        }
+        s.current_dir = next_dir.clone()
+        s.selected_file_idx = 0
+        s.status_text = "Browsing ${next_dir}"
+        queue_job(mut s, .ListFiles { dir: next_dir })
+    } else {
+        let full_path = join_dir_path(s.current_dir, entry.name)
+        s.status_text = "Opening ${full_path}..."
+        queue_job(mut s, .OpenFile { path: full_path })
+    }
+}
+
+priv fn request_save_editor(mut s: IdeState) {
+    if s.open_file_path.is_empty() {
+        push_chat(mut s, "error", "No file open to save.")
+        return
+    }
+    let content = s.editor_input.text()
+    s.open_file_lines = content.lines()
+    s.status_text = "Saving ${s.open_file_path}..."
+    queue_job(mut s, .SaveFile { path: s.open_file_path.clone(), content })
+}
+
 pub fn draw_ide(mut s: IdeState, mut v: tui.View<IdeMsg>) {
     let model_label = if s.config.model.is_empty() {
         "(no model)"
@@ -151,21 +215,26 @@ pub fn draw_ide(mut s: IdeState, mut v: tui.View<IdeMsg>) {
         tui.kit.status_bar(mut v, "top_bar", left_status, right_status)
 
         v.row(tui.Box { width: .Fill, height: .Fill, gap: 1, padding: .xy(1, 0) }) { mut v =>
-            // Left pane: workspace file tree
-            let files_title = pane_title("Files (${s.files.len()})", s.focus_pane == .Files)
+            // Left pane: workspace file tree with directory navigation
+            let files_header = if s.current_dir == "." {
+                "Files (${s.files.len()})"
+            } else {
+                "Files: ${s.current_dir}"
+            }
+            let files_title = pane_title(files_header, s.focus_pane == .Files)
             tui.kit.panel(
                 mut v,
                 "files_pane",
                 files_title,
                 tui.Box {
-                    width: .Fixed { cells: 26 },
+                    width: .Fixed { cells: 28 },
                     height: .Fill,
                     border: .Rounded,
                     selected: s.focus_pane == .Files,
                 },
             ) { mut v =>
                 if s.files.is_empty() {
-                    v.text("(no files loaded)", .{ dim: true })
+                    v.text("(empty directory)", .{ dim: true })
                 } else {
                     v.scroll("files_scroll", tui.Scroll { width: .Fill, height: .Fill }) { mut v =>
                         for i in 0u64..s.files.len() {
@@ -179,11 +248,13 @@ pub fn draw_ide(mut s: IdeState, mut v: tui.View<IdeMsg>) {
                 }
             }
 
-            // Center pane: code viewer
+            // Center pane: code viewer / inline editor
+            let dirty_tag = if s.editor_dirty { " [MODIFIED]" } else { "" }
+            let mode_tag = if s.edit_mode { " [EDIT]" } else { "" }
             let editor_name = if s.open_file_path.is_empty() {
                 "Editor"
             } else {
-                "Editor — ${s.open_file_path}"
+                "Editor — ${s.open_file_path}${mode_tag}${dirty_tag}"
             }
             let code_title = pane_title(editor_name, s.focus_pane == .Code)
             tui.kit.panel(
@@ -197,26 +268,47 @@ pub fn draw_ide(mut s: IdeState, mut v: tui.View<IdeMsg>) {
                     selected: s.focus_pane == .Code,
                 },
             ) { mut v =>
-                v.scroll(
-                    "code_scroll",
-                    tui.Scroll {
-                        width: .Fill,
-                        height: .Fill,
-                        offset_y: s.code_scroll,
-                    },
-                ) { mut v =>
-                    for i in 0u64..s.open_file_lines.len() {
-                        let line_no = i + 1
-                        let line_text = s.open_file_lines[i]
-                        v.rich { mut v =>
-                            v.span("${line_no} | ", .{ foreground: tui.Color.hex(0x636da6), dim: true })
-                            v.span(line_text, .{})
+                if !s.open_file_path.is_empty() {
+                    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
+                        let edit_lbl = if s.edit_mode { "View (Ctrl+E)" } else { "Edit (Ctrl+E)" }
+                        v.button("toggle_edit_btn", edit_lbl, .ToggleEditMode)
+                        if s.edit_mode || s.editor_dirty {
+                            v.button("save_file_btn", "Save (Ctrl+S)", .SaveOpenFile)
+                        }
+                    }
+                }
+
+                if s.edit_mode && !s.open_file_path.is_empty() {
+                    v.box(tui.Box { width: .Fill, height: .Fill, border: .TopThin }) { mut v =>
+                        tui.text_input(
+                            mut v,
+                            "code_editor_input",
+                            mut s.editor_input,
+                            "Edit file content (Ctrl+S to save, Ctrl+E to exit edit mode)...",
+                        )
+                    }
+                } else {
+                    v.scroll(
+                        "code_scroll",
+                        tui.Scroll {
+                            width: .Fill,
+                            height: .Fill,
+                            offset_y: s.code_scroll,
+                        },
+                    ) { mut v =>
+                        for i in 0u64..s.open_file_lines.len() {
+                            let line_no = i + 1
+                            let line_text = s.open_file_lines[i]
+                            v.rich { mut v =>
+                                v.span("${line_no} | ", .{ foreground: tui.Color.hex(0x636da6), dim: true })
+                                v.span(line_text, .{})
+                            }
                         }
                     }
                 }
             }
 
-            // Right pane: MiniMax chat + prompt input
+            // Right pane: MiniMax chat + live tool log + prompt input
             let chat_title = pane_title("MiniMax Agent", s.focus_pane == .Chat)
             tui.kit.panel(
                 mut v,
@@ -266,8 +358,10 @@ pub fn draw_ide(mut s: IdeState, mut v: tui.View<IdeMsg>) {
         }
 
         tui.kit.key_hints(mut v, "hints_bar", [
-            tui.kit.KeyHint { key: "Enter", label: "Send" },
+            tui.kit.KeyHint { key: "Enter", label: "Send/Open" },
             tui.kit.KeyHint { key: "Tab", label: "Pane" },
+            tui.kit.KeyHint { key: "Ctrl+E", label: "Edit" },
+            tui.kit.KeyHint { key: "Ctrl+S", label: "Save" },
             tui.kit.KeyHint { key: "Ctrl+M", label: "Models" },
             tui.kit.KeyHint { key: "Ctrl+R", label: "Refresh" },
             tui.kit.KeyHint { key: "Ctrl+C", label: "Quit" },
@@ -361,7 +455,7 @@ priv fn submit_input(mut s: IdeState) -> tui.Action {
     }
     if line == "/files" {
         s.status_text = "Refreshing files..."
-        queue_job(mut s, .ListFiles { dir: "." })
+        queue_job(mut s, .ListFiles { dir: s.current_dir.clone() })
         return .Redraw
     }
 
@@ -375,18 +469,28 @@ priv fn submit_input(mut s: IdeState) -> tui.Action {
 pub fn update_ide(mut s: IdeState, move msg: IdeMsg) -> tui.Action {
     match msg {
         .SelectFile { idx } => {
-            if idx < s.files.len() {
-                s.selected_file_idx = idx
-                let entry = s.files[idx]
-                if !entry.is_dir {
-                    s.status_text = "Opening ${entry.name}..."
-                    queue_job(mut s, .OpenFile { path: entry.name.clone() })
-                }
-            }
+            activate_selected_entry(mut s, idx)
             .Redraw
         }
         .FocusPane { pane } => {
             s.focus_pane = pane
+            .Redraw
+        }
+        .ToggleEditMode => {
+            if !s.open_file_path.is_empty() {
+                s.edit_mode = !s.edit_mode
+                if s.edit_mode {
+                    s.focus_pane = .Code
+                    s.status_text = "Editing ${s.open_file_path} (Ctrl+S to save)"
+                } else {
+                    s.open_file_lines = s.editor_input.text().lines()
+                    s.status_text = "Viewing ${s.open_file_path}"
+                }
+            }
+            .Redraw
+        }
+        .SaveOpenFile => {
+            request_save_editor(mut s)
             .Redraw
         }
         .ToggleModelPicker => {
@@ -412,10 +516,11 @@ pub fn update_ide(mut s: IdeState, move msg: IdeMsg) -> tui.Action {
         }
         .RefreshFiles => {
             s.status_text = "Refreshing files..."
-            queue_job(mut s, .ListFiles { dir: "." })
+            queue_job(mut s, .ListFiles { dir: s.current_dir.clone() })
             .Redraw
         }
-        .FilesLoaded { entries } => {
+        .FilesLoaded { dir, entries } => {
+            s.current_dir = dir
             s.files = entries
             if s.selected_file_idx >= s.files.len() && !s.files.is_empty() {
                 s.selected_file_idx = 0
@@ -425,15 +530,29 @@ pub fn update_ide(mut s: IdeState, move msg: IdeMsg) -> tui.Action {
             }
             .Redraw
         }
-        .FileOpened { path, lines, err } => {
+        .FileOpened { path, content, err } => {
             if !err.is_empty() {
                 push_chat(mut s, "error", err)
                 s.status_text = "Failed to open file"
             } else {
                 s.open_file_path = path.clone()
-                s.open_file_lines = lines
+                s.open_file_lines = content.lines()
+                s.editor_input.set_text(move content)
+                s.editor_dirty = false
                 s.code_scroll = 0
                 s.status_text = "Viewing ${path}"
+            }
+            .Redraw
+        }
+        .FileSaved { path, err } => {
+            if !err.is_empty() {
+                push_chat(mut s, "error", "Save failed: ${err}")
+                s.status_text = "Save failed"
+            } else {
+                s.editor_dirty = false
+                s.status_text = "Saved ${path}"
+                push_chat(mut s, "system", "Saved ${path}")
+                queue_job(mut s, .ListFiles { dir: s.current_dir.clone() })
             }
             .Redraw
         }
@@ -457,6 +576,11 @@ pub fn update_ide(mut s: IdeState, move msg: IdeMsg) -> tui.Action {
             }
             .Redraw
         }
+        .ToolNotice { text } => {
+            push_chat(mut s, "tool", text)
+            s.status_text = "Running tools..."
+            .Redraw
+        }
         .AgentReply { text, err } => {
             s.busy = false
             if !err.is_empty() {
@@ -465,7 +589,10 @@ pub fn update_ide(mut s: IdeState, move msg: IdeMsg) -> tui.Action {
             } else {
                 s.status_text = "Ready"
                 push_chat(mut s, "assistant", text)
-                queue_job(mut s, .ListFiles { dir: "." })
+                queue_job(mut s, .ListFiles { dir: s.current_dir.clone() })
+                if !s.open_file_path.is_empty() && !s.editor_dirty {
+                    queue_job(mut s, .OpenFile { path: s.open_file_path.clone() })
+                }
             }
             .Redraw
         }
@@ -479,12 +606,36 @@ pub fn handle_ide_event(mut s: IdeState, ev: terminal.Event) -> tui.Action {
     }
     if tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
         s.status_text = "Refreshing files..."
-        queue_job(mut s, .ListFiles { dir: "." })
+        queue_job(mut s, .ListFiles { dir: s.current_dir.clone() })
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('e', terminal.MOD_CTRL), ev) {
+        if !s.open_file_path.is_empty() {
+            s.edit_mode = !s.edit_mode
+            if s.edit_mode {
+                s.focus_pane = .Code
+                s.status_text = "Editing ${s.open_file_path} (Ctrl+S to save)"
+            } else {
+                s.open_file_lines = s.editor_input.text().lines()
+                s.status_text = "Viewing ${s.open_file_path}"
+            }
+            return .Redraw
+        }
+        return .None
+    }
+    if tui.matches_chord(tui.chord('s', terminal.MOD_CTRL), ev) {
+        request_save_editor(mut s)
         return .Redraw
     }
     if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
         if s.show_model_picker {
             s.show_model_picker = false
+            return .Redraw
+        }
+        if s.edit_mode {
+            s.edit_mode = false
+            s.open_file_lines = s.editor_input.text().lines()
+            s.status_text = "Viewing ${s.open_file_path}"
             return .Redraw
         }
         return .None
@@ -515,7 +666,27 @@ pub fn handle_ide_event(mut s: IdeState, ev: terminal.Event) -> tui.Action {
                     .None => .None
                 }
             }
-            if s.focus_pane == .Code {
+            if s.focus_pane == .Code && !s.show_model_picker {
+                if s.edit_mode {
+                    let res = s.editor_input.handle_key(tui.KeyEvent { code, mods, kind })
+                    return match res {
+                        .Changed => {
+                            s.editor_dirty = true
+                            .Redraw
+                        }
+                        .Submit => {
+                            let _ = s.editor_input.insert("\n")
+                            s.editor_dirty = true
+                            .Redraw
+                        }
+                        .Cancel => {
+                            s.edit_mode = false
+                            s.open_file_lines = s.editor_input.text().lines()
+                            .Redraw
+                        }
+                        .None => .None
+                    }
+                }
                 if code == terminal.KEY_DOWN || code == 'j' {
                     s.code_scroll += 1
                     return .Redraw
@@ -539,7 +710,7 @@ pub fn handle_ide_event(mut s: IdeState, ev: terminal.Event) -> tui.Action {
                     return .Redraw
                 }
             }
-            if s.focus_pane == .Files {
+            if s.focus_pane == .Files && !s.show_model_picker {
                 if (code == terminal.KEY_DOWN || code == 'j') && !s.files.is_empty() {
                     if s.selected_file_idx + 1 < s.files.len() {
                         s.selected_file_idx += 1
@@ -551,12 +722,8 @@ pub fn handle_ide_event(mut s: IdeState, ev: terminal.Event) -> tui.Action {
                     return .Redraw
                 }
                 if code == terminal.KEY_ENTER && s.selected_file_idx < s.files.len() {
-                    let entry = s.files[s.selected_file_idx]
-                    if !entry.is_dir {
-                        s.status_text = "Opening ${entry.name}..."
-                        queue_job(mut s, .OpenFile { path: entry.name.clone() })
-                        return .Redraw
-                    }
+                    activate_selected_entry(mut s, s.selected_file_idx)
+                    return .Redraw
                 }
             }
             .None
@@ -597,6 +764,9 @@ priv fn load_file_entries(dir: str) -> Vec<FileEntry> needs { std.sys.Fs } {
     dirs.sort()
     files.sort()
     let out: Vec<FileEntry> = []
+    if dir != "." && !dir.is_empty() {
+        out.push(FileEntry { name: "..", is_dir: true })
+    }
     for d in dirs {
         out.push(FileEntry { name: d.clone(), is_dir: true })
     }
@@ -619,17 +789,29 @@ priv fn run_worker(
         match job {
             .ListFiles { dir } => {
                 let entries = load_file_entries(dir)
-                let _ = inbox.send(.FilesLoaded { entries })
+                let _ = inbox.send(.FilesLoaded { dir, entries })
                 let _ = waker.wake()
             }
             .OpenFile { path } => {
                 let read_res = try read_file(path, 131072)
                 match read_res {
                     .Ok(text) => {
-                        let _ = inbox.send(.FileOpened { path, lines: text.lines(), err: "" })
+                        let _ = inbox.send(.FileOpened { path, content: text, err: "" })
                     }
                     .Err(e) => {
-                        let _ = inbox.send(.FileOpened { path, lines: [], err: format_tool_error(e) })
+                        let _ = inbox.send(.FileOpened { path, content: "", err: format_tool_error(e) })
+                    }
+                }
+                let _ = waker.wake()
+            }
+            .SaveFile { path, content } => {
+                let save_res = try write_file(path, content)
+                match save_res {
+                    .Ok(_) => {
+                        let _ = inbox.send(.FileSaved { path, err: "" })
+                    }
+                    .Err(e) => {
+                        let _ = inbox.send(.FileSaved { path, err: format_tool_error(e) })
                     }
                 }
                 let _ = waker.wake()
@@ -689,16 +871,37 @@ priv fn run_worker(
                 reset_conversation(mut agent)
             }
             .SendPrompt { prompt } => {
-                let turn = try run_turn(mut agent, prompt)
-                match turn {
-                    .Ok(answer) => {
-                        let _ = inbox.send(.AgentReply { text: answer, err: "" })
+                begin_turn(mut agent, prompt)
+                loop (round: u64 = 0) {
+                    if round >= agent.max_tool_rounds {
+                        let _ = inbox.send(.AgentReply {
+                            text: "[stopped after reaching max tool rounds (${agent.max_tool_rounds})]",
+                            err: "",
+                        })
+                        let _ = waker.wake()
+                        break
                     }
-                    .Err(e) => {
-                        let _ = inbox.send(.AgentReply { text: "", err: format_minimax_error(e) })
+                    let step_res = try step_turn(mut agent, false)
+                    match step_res {
+                        .Ok(step) => {
+                            for log in step.tool_logs {
+                                let _ = inbox.send(.ToolNotice { text: log.clone() })
+                                let _ = waker.wake()
+                            }
+                            if step.done {
+                                let _ = inbox.send(.AgentReply { text: step.reply, err: "" })
+                                let _ = waker.wake()
+                                break
+                            }
+                            continue(round + 1)
+                        }
+                        .Err(e) => {
+                            let _ = inbox.send(.AgentReply { text: "", err: format_minimax_error(e) })
+                            let _ = waker.wake()
+                            break
+                        }
                     }
                 }
-                let _ = waker.wake()
             }
         }
     }
@@ -774,8 +977,8 @@ test "ide renders 3-pane layout with files, code, and chat" {
     }
     let state = new_ide_state(move cfg)
     state.files = [
+        FileEntry { name: "src", is_dir: true },
         FileEntry { name: "main.blood", is_dir: false },
-        FileEntry { name: "config.blood", is_dir: false },
     ]
     state.open_file_path = "main.blood"
     state.open_file_lines = ["namespace blood_minimax_harness", "pub fn main() -> u8 { 0 }"]
@@ -806,4 +1009,40 @@ test "ide slash /key queues SetKey and model picker toggles" {
     let toggle = handle_ide_event(mut state, .Key { code: 'm', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
     assert toggle == .Redraw
     assert state.show_model_picker
+}
+
+test "ide navigates directories and saves inline edits" {
+    let cfg = Config {
+        api_key: "sk-demo-12345678",
+        base_url: DEFAULT_BASE_URL,
+        model: "MiniMax-M2",
+    }
+    let state = new_ide_state(move cfg)
+    state.files = [FileEntry { name: "src", is_dir: true }]
+    let _ = update_ide(mut state, .SelectFile { idx: 0 })
+    assert state.current_dir == "src"
+    assert state.pending_jobs[0] == .ListFiles { dir: "src" }
+
+    state.pending_jobs.clear()
+    let _ = update_ide(mut state, .FileOpened { path: "src/app.blood", content: "fn a() {}", err: "" })
+    let _ = handle_ide_event(mut state, .Key { code: 'e', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert state.edit_mode
+    state.editor_input.set_text("fn a() { 1 }")
+    let _ = handle_ide_event(mut state, .Key { code: 's', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert state.pending_jobs.len() == 1
+    assert state.pending_jobs[0] == .SaveFile { path: "src/app.blood", content: "fn a() { 1 }" }
+}
+
+test "ide displays live tool notifications in chat pane" {
+    let cfg = Config {
+        api_key: "sk-demo-12345678",
+        base_url: DEFAULT_BASE_URL,
+        model: "MiniMax-M2",
+    }
+    let state = new_ide_state(move cfg)
+    let _ = update_ide(mut state, .ToolNotice { text: "grep_search({\"pattern\":\"main\"})\n  -> main.blood:1: pub fn main()" })
+    let app = tui.TestApp.new<IdeMsg>(120, 30)
+    app.draw { mut v => draw_ide(mut state, mut v) }
+    assert app.contains("Tool:")
+    assert app.contains("grep_search")
 }
