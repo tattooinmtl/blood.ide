@@ -4,6 +4,7 @@
 # 3. Configures `blood` (no args) to launch Blood.ide while forwarding compiler
 #    subcommands (`blood test`, `blood build`, etc.) to the Blood compiler.
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $RepoDir = Split-Path -Parent $PSScriptRoot
 $InstallBin = Join-Path $env:LOCALAPPDATA "Blood.ide\bin"
